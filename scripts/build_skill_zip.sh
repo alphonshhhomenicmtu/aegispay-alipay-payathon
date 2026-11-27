@@ -39,6 +39,26 @@ cp "$ROOT/skill.md" "$ROOT/package.json" "$ROOT/README.md" "$pack/"
 cp "${sources[@]}" "$pack/src/"
 cp "$ROOT/web/index.html" "$ROOT/web/app.js" "$ROOT/web/styles.css" "$pack/web/"
 
+# The live server mounts web/ at /. A file opened from the unzipped tree
+# does not, so the packed page must use sibling-relative asset URLs.
+python3 - "$pack/web/index.html" << 'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+repls = {
+    'href="/styles.css"': 'href="styles.css"',
+    'src="/app.js"': 'src="app.js"',
+}
+for old, new in repls.items():
+    if old not in text:
+        raise SystemExit(f"packed page missing {old}")
+    text = text.replace(old, new, 1)
+if 'href="/styles.css"' in text or 'src="/app.js"' in text:
+    raise SystemExit("packed page still uses root-absolute UI assets")
+path.write_text(text, encoding="utf-8")
+PY
+
 python3 - "$pack" << 'PY'
 import sys
 from pathlib import Path
@@ -93,6 +113,11 @@ with zipfile.ZipFile(zip_path) as archive:
     sources = [name for name in names if name.startswith("src/") and name.endswith(".mjs")]
     if bad or missing or not sources:
         raise SystemExit(f"zip check failed bad={bad} missing={missing} sources={sources}")
+    page = archive.read("web/index.html").decode("utf-8")
+    if 'href="styles.css"' not in page or 'src="app.js"' not in page:
+        raise SystemExit("zip page is not standalone-relative")
+    if 'href="/styles.css"' in page or 'src="/app.js"' in page:
+        raise SystemExit("zip page still uses root-absolute UI assets")
     web_ok = {"web/index.html", "web/app.js", "web/styles.css"}
     if any(
         not (
