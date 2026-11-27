@@ -19,6 +19,8 @@
 
 ## 2. 12 月 1 日前官网报名填写模板 (Copy-Paste Ready)
 
+- **公开仓库**：https://github.com/alphonshhhomenicmtu/aegispay-alipay-payathon
+- **GitHub Pages（`/docs`）**：https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/
 - **参赛形式**：个人参赛（Solo）
 - **作品名称（中文）**：`智付盾（AegisPay Skill）— 面向支付宝 AI 付的智能体消费风控与安全支付技能`
 - **作品名称（英文）**：`AegisPay Skill — Autonomous Agent Payment & Spend-Policy Guard`
@@ -40,7 +42,7 @@
 - [x] **单元测试 43/43 PASS**：在仓库根目录执行 `node --test tests/*.test.mjs`（`npm test`）。2026-11-27 复跑为 43 通过、0 失败。其中 33 个是策略、风控、MCP 与 HTTP 用例，10 个是 RSA2 用例；RSA2 用例 mock `fetch`，不访问支付宝网关。默认运行不读取 AppID 或私钥。
 - [ ] **接通 OpenAPI 沙盒 RSA2（约 1 分钟，见下一节）**：只在当前 shell 导出 `ALIPAY_APP_ID` 与沙盒应用私钥。不要写入仓库，不要打进日志。未接通前，演示与 `npm test` 仍走离线沙盒。
 - [ ] **录制 2 分钟演示视频**：按 `docs/DEMO_2MIN_SCRIPT_CN.md`，打开 `docs/index.html`（无需后端）依次点击 5 个沙盒演练。该静态页不引用「33 tests」或「42 tests」徽章，回执前缀是 `LOCAL-SANDBOX`，不连接网关。本地 `web/` 控制台仍可用 `npm start` 做全量演示。
-- [ ] **公开仓库 / 展示链接**：推送至独立公开 GitHub 仓库，并开启 GitHub Pages（`/docs`）托管 `docs/index.html`，把该链接提交至比赛后台。
+- [x] **公开仓库 / 展示链接**：https://github.com/alphonshhhomenicmtu/aegispay-alipay-payathon 。GitHub Pages（`main` / `/docs`）托管 `docs/index.html`：https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/ 。把 Pages 链接提交至比赛后台。
 
 ---
 

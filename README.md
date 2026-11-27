@@ -4,6 +4,9 @@
 
 > 专为 **支付宝 AI 付黑客松（PAYATHON 2026）** 打造的智能体自主支付安全网关与消费风控技能（支持 `Skill Pay` / `Agent Pay` / `Vibe Pay`）。
 
+- **GitHub:** https://github.com/alphonshhhomenicmtu/aegispay-alipay-payathon
+- **GitHub Pages:** https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/
+
 ---
 
 ## Why AegisPay / 为什么需要智付盾？
