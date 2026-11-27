@@ -48,6 +48,12 @@
     h1 { margin: 0; font-size: 20px; }
     h1 span { color: var(--cyan); font-weight: 600; }
     .sub { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+    nav.materials { display: flex; gap: 8px; align-items: center; }
+    nav.materials a, nav.materials button {
+      font: 13px/1 ui-sans-serif, sans-serif; color: var(--text); background: var(--surface-2);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; text-decoration: none; cursor: pointer;
+    }
+    #demo-player { width: 100%; max-height: 280px; background: #000; border-radius: 12px; }
     .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
     .card, .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
     .label { color: var(--muted); font-size: 12px; }
@@ -115,7 +121,12 @@
           <p class="sub">Alipay AI Pay PAYATHON 2026 · 静态演练页 · 每次点击都从干净账本重放</p>
         </div>
       </div>
+      <nav class="materials" aria-label="计划书和演示">
+        <a href="./aegispay-pitch-deck.pdf">计划书 PDF</a>
+        <button type="button" id="play-demo">播放 2 分钟演示</button>
+      </nav>
     </header>
+    <video id="demo-player" hidden controls preload="none" src="./aegispay-demo-2min-1080p.mp4"></video>
     <section class="metrics" aria-label="当前演练额度">
       <article class="card"><div class="label">24 小时已用 / 上限</div><div class="value" id="m-daily">¥0.00 / ¥1,000.00</div><div class="track"><div class="fill" id="bar-daily"></div></div></article>
       <article class="card"><div class="label">单笔上限</div><div class="value">¥500.00</div><div class="label">人工确认阈值 ¥100.00</div></article>
@@ -157,6 +168,11 @@
     <pre id="selftest" hidden></pre>
   </div>
   <script>
+    document.getElementById("play-demo").addEventListener("click", () => {
+      const player = document.getElementById("demo-player");
+      player.hidden = false;
+      player.play().catch(() => {});
+    });
     const SIGNING_SECRET = "aegispay-local-sandbox-demo-key";
     const K256 = new Uint32Array([
       0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
