@@ -1,5 +1,6 @@
 ---
 name: aegispay-skill
+description: Spend-policy guard and MCP server for Alipay AI Pay. Quotes, authorizes, and revokes Skill Pay, Agent Pay, and Vibe Pay intents with per-transaction and 24h caps, velocity limits, prompt-injection checks, idempotency, HITL confirmation, and HMAC-SHA256 receipts.
 version: 1.0.0
 display_name: AegisPay Skill / 智付盾
 category: agent-payment-security
