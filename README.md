@@ -6,6 +6,7 @@
 
 - **GitHub:** https://github.com/alphonshhhomenicmtu/aegispay-alipay-payathon
 - **GitHub Pages:** https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/
+- **Interactive sandbox (6 scenarios):** https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/demo-sandbox.html (`docs/demo-sandbox.html`)
 
 ---
 
@@ -78,7 +79,7 @@ npm run mcp
 - `AEGISPAY_SIGNING_SECRET` — HMAC-SHA256 receipt signing key (defaults to ephemeral CSPRNG key in sandbox).
 - `PORT` — Web console port (default `4280`).
 
-`npm test` is `node --test tests/*.test.mjs`. Latest local run: **43/43 PASS** (the original 33 policy, risk, MCP, and HTTP cases, plus 10 RSA2 cases). Those RSA2 cases mock `fetch`. They do not call Alipay.
+`npm test` is `node --test tests/*.test.mjs`. Latest local run: **48/48 PASS** (RSA2 10, MCP/HTTP 7, policy 31, including the parallel race and idempotency fixes). Those RSA2 cases mock `fetch`. They do not call Alipay.
 
 ---
 

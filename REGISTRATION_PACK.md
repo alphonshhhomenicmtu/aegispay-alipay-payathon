@@ -40,7 +40,7 @@
 ## 3. 12 月 9 日正式提交前检查清单 (Pre-Submission Checklist)
 
 - [x] **12 月 1 日前**：登录 `https://aipay.alipay.com/community/events/payathon-2026` 完成支付宝账号实名报名（锁定参赛资格）。
-- [x] **单元测试 43/43 PASS**：在仓库根目录执行 `node --test tests/*.test.mjs`（`npm test`）。2026-11-27 复跑为 43 通过、0 失败。其中 33 个是策略、风控、MCP 与 HTTP 用例，10 个是 RSA2 用例；RSA2 用例 mock `fetch`，不访问支付宝网关。默认运行不读取 AppID 或私钥。
+- [x] **单元测试 48/48 PASS**：在仓库根目录执行 `node --test tests/*.test.mjs`（`npm test`）。2026-11-28 复跑为 48 通过、0 失败。其中 RSA2 10 个、MCP/HTTP 7 个、策略 31 个（含并行竞态与幂等修复）。RSA2 用例 mock `fetch`，不访问支付宝网关。默认运行不读取 AppID 或私钥。
 - [ ] **接通 OpenAPI 沙盒 RSA2（约 1 分钟，见下一节）**：只在当前 shell 导出 `ALIPAY_APP_ID` 与沙盒应用私钥。不要写入仓库，不要打进日志。未接通前，演示与 `npm test` 仍走离线沙盒。
 - [ ] **录制 2 分钟演示视频**：按 `docs/DEMO_2MIN_SCRIPT_CN.md`，打开 `docs/index.html`（无需后端）依次点击 5 个沙盒演练。该静态页不引用「33 tests」或「42 tests」徽章，回执前缀是 `LOCAL-SANDBOX`，不连接网关。本地 `web/` 控制台仍可用 `npm start` 做全量演示。
 - [ ] **Skill Pay 作品链接**：上架到 `skillpay.alipay.com` 公开货架后，把该商品详情页填进赛道作品链接。导入用仓库 https://github.com/alphonshhhomenicmtu/aegispay-alipay-payathon ，或 Skill ZIP。不要把 GitHub Pages 填进这个栏。

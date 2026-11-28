@@ -49,7 +49,7 @@
     h1 { margin: 0; font-size: 20px; }
     h1 span { color: var(--cyan); font-weight: 600; }
     .sub { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
-    nav.materials { display: flex; gap: 8px; align-items: center; }
+    nav.materials { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     nav.materials a, nav.materials button {
       font: 13px/1 ui-sans-serif, sans-serif; color: var(--text); background: var(--surface-2);
       border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; text-decoration: none; cursor: pointer;
@@ -122,7 +122,8 @@
           <p class="sub">Alipay AI Pay PAYATHON 2026 · 静态演练页 · 每次点击都从干净账本重放</p>
         </div>
       </div>
-      <nav class="materials" aria-label="计划书和演示">
+      <nav class="materials" aria-label="交互沙盒、计划书和演示">
+        <a href="https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/demo-sandbox.html">6 场景交互沙盒</a>
         <a href="./aegispay-pitch-deck.pdf">计划书 PDF</a>
         <button type="button" id="play-demo">播放 2 分钟演示</button>
       </nav>
