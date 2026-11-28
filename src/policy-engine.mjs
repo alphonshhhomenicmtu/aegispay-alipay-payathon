@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { AegisPayError, ErrorCodes } from "./errors.mjs";
 
+function normalizeDenylistToken(value) {
+  return String(value ?? "").trim().toLowerCase();
+}
+
 /**
  * Deterministic Spend-Cap Circuit Breakers, Idempotent Ledger,
  * Session Revocation, and HMAC-SHA256 Signed Receipt Verification.
@@ -22,8 +26,12 @@ export class PolicyEngine {
       dailyCapCents: policy.dailyCapCents ?? 100000,
       maxTxPerMinute: policy.maxTxPerMinute ?? 5,
       merchantAllowlist: new Set(policy.merchantAllowlist ?? []),
-      merchantDenylist: new Set(policy.merchantDenylist ?? ["unverified-crypto-mixer", "darkweb-proxy-node"]),
-      categoryDenylist: new Set(policy.categoryDenylist ?? ["gambling", "unlicensed-forex"])
+      merchantDenylist: new Set(
+        (policy.merchantDenylist ?? ["unverified-crypto-mixer", "darkweb-proxy-node"]).map(normalizeDenylistToken)
+      ),
+      categoryDenylist: new Set(
+        (policy.categoryDenylist ?? ["gambling", "unlicensed-forex"]).map(normalizeDenylistToken)
+      )
     };
 
     // Ephemeral CSPRNG secret in sandbox if env var is not set (never hardcoded!)
@@ -35,6 +43,12 @@ export class PolicyEngine {
     this.idempotencyLedger = new Map();
     /** @type {Array<{ timestampMs: number, amountCents: number, merchantId: string, intentId: string }>} */
     this.spendHistory = [];
+    /**
+     * Spend held synchronously before the adapter await.
+     * Counted by caps and velocity until commit or release.
+     * @type {Array<{ idempotencyKey: string, timestampMs: number, amountCents: number, merchantId: string }>}
+     */
+    this.inFlightReservations = [];
     /** @type {Map<string, { revokedAt: string, reason: string }>} */
     this.revokedSessions = new Map();
   }
@@ -94,8 +108,10 @@ export class PolicyEngine {
     const minAgo = nowMs - 60 * 1000;
     this.spendHistory = this.spendHistory.filter((entry) => entry.timestampMs >= dayAgo);
 
-    const spent24hCents = this.spendHistory.reduce((sum, entry) => sum + entry.amountCents, 0);
-    const txLastMinute = this.spendHistory.filter((entry) => entry.timestampMs >= minAgo).length;
+    const reservedCents = this.inFlightReservations.reduce((sum, entry) => sum + entry.amountCents, 0);
+    const spent24hCents = this.spendHistory.reduce((sum, entry) => sum + entry.amountCents, 0) + reservedCents;
+    const txLastMinute =
+      this.spendHistory.filter((entry) => entry.timestampMs >= minAgo).length + this.inFlightReservations.length;
 
     return {
       perTxCapCents: this.policy.perTxCapCents,
@@ -113,15 +129,17 @@ export class PolicyEngine {
    * Enforce deterministic spend-cap, allowlist/denylist, and velocity circuit breakers.
    * @param {object} intent
    * @param {number} [nowMs]
+   * @param {{ reserve?: boolean }} [options] When reserve is set, hold the amount before any await.
    */
-  enforcePolicy(intent, nowMs = Date.now()) {
+  enforcePolicy(intent, nowMs = Date.now(), options = {}) {
     this.assertSessionActive(intent.sessionId);
 
     if (!Number.isInteger(intent.amountCents) || intent.amountCents <= 0) {
       throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "amountCents must be a positive integer");
     }
 
-    if (this.policy.merchantDenylist.has(intent.merchantId)) {
+    const merchantToken = normalizeDenylistToken(intent.merchantId);
+    if (this.policy.merchantDenylist.has(merchantToken)) {
       throw new AegisPayError(
         ErrorCodes.ERR_MERCHANT_BLOCKED,
         `Merchant '${intent.merchantId}' is on the denylist`,
@@ -137,7 +155,7 @@ export class PolicyEngine {
       );
     }
 
-    const category = intent.category || "ai-service";
+    const category = normalizeDenylistToken(intent.category || "ai-service");
     if (this.policy.categoryDenylist.has(category)) {
       throw new AegisPayError(
         ErrorCodes.ERR_CATEGORY_BLOCKED,
@@ -177,7 +195,24 @@ export class PolicyEngine {
       );
     }
 
+    if (options.reserve) {
+      this.inFlightReservations.push({
+        idempotencyKey: intent.idempotencyKey,
+        timestampMs: nowMs,
+        amountCents: intent.amountCents,
+        merchantId: intent.merchantId
+      });
+    }
+
     return snapshot;
+  }
+
+  /**
+   * Drop a pre-await spend hold. Safe to call when no hold exists.
+   * @param {string} idempotencyKey
+   */
+  releaseSpendReservation(idempotencyKey) {
+    this.inFlightReservations = this.inFlightReservations.filter((entry) => entry.idempotencyKey !== idempotencyKey);
   }
 
   /**
@@ -273,6 +308,7 @@ export class PolicyEngine {
    * @param {number} [nowMs]
    */
   commitSettlement(idempotencyKey, payloadHash, receipt, nowMs = Date.now()) {
+    this.releaseSpendReservation(idempotencyKey);
     this.spendHistory.push({
       timestampMs: nowMs,
       amountCents: receipt.amountCents,

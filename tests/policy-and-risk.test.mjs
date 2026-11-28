@@ -4,6 +4,8 @@ import { AegisPayEngine } from "../src/aegispay.mjs";
 import { ErrorCodes } from "../src/errors.mjs";
 import { computeMedian } from "../src/risk-guard.mjs";
 import { AlipayAdapter } from "../src/alipay-adapter.mjs";
+import { handleMcpRequest } from "../src/mcp-server.mjs";
+import { createAegisPayServer } from "../src/server.mjs";
 
 function makeEngine(overrides = {}) {
   return new AegisPayEngine({
@@ -312,5 +314,189 @@ describe("AegisPay Policy, Risk Guard & Idempotency", () => {
         }),
       (err) => err.code === ErrorCodes.ERR_PRICE_SPIKE
     );
+  });
+
+  it("44. 12 parallel sub-¥100 auths stop at velocity 5 and stay inside the daily cap", async () => {
+    const engine = new AegisPayEngine({ signingSecret: "test-race-secret" });
+    assert.equal(engine.adapter.simulatedLatencyMs, 15);
+    assert.equal(engine.adapter.sandboxMode, true);
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 12 }, (_, i) =>
+        engine.authorizeAgentPayment({
+          sessionId: "race-session",
+          idempotencyKey: `race-cap-${i}`,
+          merchantId: "fresh-skill-vendor",
+          amountCents: 9999
+        })
+      )
+    );
+
+    const settled = results.filter((r) => r.status === "fulfilled" && r.value.status === "SETTLED");
+    const rejected = results.filter((r) => r.status === "rejected");
+    const snap = engine.policyEngine.getBudgetSnapshot();
+
+    assert.equal(settled.length, 5);
+    assert.equal(rejected.length, 7);
+    assert.ok(rejected.every((r) => r.reason.code === ErrorCodes.ERR_VELOCITY_EXCEEDED));
+    assert.equal(snap.spent24hCents, 49995);
+    assert.equal(snap.txLastMinute, 5);
+    assert.ok(snap.spent24hCents <= snap.dailyCapCents);
+    assert.equal(engine.policyEngine.inFlightReservations.length, 0);
+  });
+
+  it("45. parallel auths reserve daily spend before sandbox latency", async () => {
+    const engine = new AegisPayEngine({
+      signingSecret: "test-daily-race-secret",
+      policy: { perTxCapCents: 50000, dailyCapCents: 30000, maxTxPerMinute: 20 },
+      risk: { hitlThresholdCents: 100000 },
+      adapter: { sandboxMode: true, simulatedLatencyMs: 30 }
+    });
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 6 }, (_, i) =>
+        engine.authorizeAgentPayment({
+          idempotencyKey: `daily-race-${i}`,
+          merchantId: "fresh-skill-vendor",
+          amountCents: 9999
+        })
+      )
+    );
+
+    const settled = results.filter((r) => r.status === "fulfilled" && r.value.status === "SETTLED");
+    const rejected = results.filter((r) => r.status === "rejected");
+    const spent = engine.policyEngine.getBudgetSnapshot().spent24hCents;
+
+    assert.equal(settled.length, 3);
+    assert.equal(rejected.length, 3);
+    assert.ok(rejected.every((r) => r.reason.code === ErrorCodes.ERR_CAP_EXCEEDED));
+    assert.equal(spent, 29997);
+    assert.ok(spent <= 30000);
+  });
+
+  it("46. client _hitlApproved cannot skip HITL on the engine, MCP, or HTTP", async () => {
+    const engine = makeEngine();
+    const held = await engine.authorizeAgentPayment({
+      idempotencyKey: "hitl-client-flag",
+      merchantId: "fresh-skill-vendor",
+      amountCents: 20000,
+      _hitlApproved: true
+    });
+    assert.equal(held.status, "PENDING_CONFIRMATION");
+    assert.equal(engine.policyEngine.getBudgetSnapshot().spent24hCents, 0);
+
+    const approved = await engine.confirmPendingPayment(held.confirmationId, true);
+    assert.equal(approved.status, "SETTLED");
+    assert.equal(approved.receipt.amountCents, 20000);
+
+    const mcpEngine = new AegisPayEngine({ signingSecret: "test-mcp-hitl" });
+    const mcpRes = await handleMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 46,
+        method: "tools/call",
+        params: {
+          name: "authorize_agent_payment",
+          arguments: {
+            merchantId: "fresh-skill-vendor",
+            amountCents: 25000,
+            idempotencyKey: "mcp-hitl-flag",
+            _hitlApproved: true
+          }
+        }
+      },
+      mcpEngine
+    );
+    assert.equal(mcpRes.result.structuredContent.status, "PENDING_CONFIRMATION");
+    assert.notEqual(mcpRes.result.isError, true);
+
+    const server = createAegisPayServer({ signingSecret: "test-http-hitl" });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    try {
+      const authRes = await fetch(`http://127.0.0.1:${port}/api/authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          merchantId: "fresh-skill-vendor",
+          amountCents: 20000,
+          idempotencyKey: "http-hitl-flag",
+          _hitlApproved: true
+        })
+      });
+      assert.equal(authRes.status, 202);
+      const body = await authRes.json();
+      assert.equal(body.status, "PENDING_CONFIRMATION");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("47. denylist matching is case-insensitive for merchants and categories", async () => {
+    const engine = makeEngine();
+    await assert.rejects(
+      () =>
+        engine.authorizeAgentPayment({
+          idempotencyKey: "deny-case-merchant",
+          merchantId: "Unverified-Crypto-Mixer",
+          amountCents: 500
+        }),
+      (err) => err.code === ErrorCodes.ERR_MERCHANT_BLOCKED
+    );
+    await assert.rejects(
+      () =>
+        engine.authorizeAgentPayment({
+          idempotencyKey: "deny-case-category",
+          merchantId: "fresh-skill-vendor",
+          category: "Gambling",
+          amountCents: 500
+        }),
+      (err) => err.code === ErrorCodes.ERR_CATEGORY_BLOCKED
+    );
+    assert.equal(engine.policyEngine.getBudgetSnapshot().spent24hCents, 0);
+  });
+
+  it("48. missing or blank idempotencyKey is rejected and does not double-settle", async () => {
+    const engine = makeEngine();
+    await assert.rejects(
+      () => engine.authorizeAgentPayment({ merchantId: "fresh-skill-vendor", amountCents: 300 }),
+      (err) => err.code === ErrorCodes.ERR_VALIDATION
+    );
+    await assert.rejects(
+      () =>
+        engine.authorizeAgentPayment({
+          merchantId: "fresh-skill-vendor",
+          amountCents: 300,
+          idempotencyKey: "   "
+        }),
+      (err) => err.code === ErrorCodes.ERR_VALIDATION
+    );
+    await assert.rejects(
+      () =>
+        engine.authorizeAgentPayment({
+          merchantId: "fresh-skill-vendor",
+          amountCents: 300,
+          idempotencyKey: ""
+        }),
+      (err) => err.code === ErrorCodes.ERR_VALIDATION
+    );
+
+    const mcpEngine = new AegisPayEngine({ signingSecret: "test-mcp-idem" });
+    const mcpRes = await handleMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 48,
+        method: "tools/call",
+        params: {
+          name: "authorize_agent_payment",
+          arguments: { merchantId: "fresh-skill-vendor", amountCents: 300 }
+        }
+      },
+      mcpEngine
+    );
+    assert.equal(mcpRes.result.isError, true);
+    assert.equal(mcpRes.result.structuredContent.code, ErrorCodes.ERR_VALIDATION);
+    assert.equal(mcpEngine.policyEngine.getBudgetSnapshot().spent24hCents, 0);
+    assert.equal(engine.policyEngine.getBudgetSnapshot().spent24hCents, 0);
   });
 });

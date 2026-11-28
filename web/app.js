@@ -130,7 +130,7 @@ function getFormPayload() {
     merchantId: $("f-merchant").value.trim(),
     amountCents: Math.round(yuan * 100),
     track: $("f-track").value,
-    idempotencyKey: $("f-idem").value.trim() || undefined,
+    idempotencyKey: $("f-idem").value.trim(),
     description: $("f-desc").value.trim()
   };
 }
@@ -179,6 +179,7 @@ $("btn-tamper").addEventListener("click", async () => {
 $("sim-normal").addEventListener("click", async () => {
   const res = await api("/api/authorize", {
     sessionId: SESSION_ID,
+    idempotencyKey: `sim-normal-${Date.now()}`,
     merchantId: "qwen-api-gateway",
     amountCents: 1200,
     track: "Skill Pay",
@@ -190,9 +191,11 @@ $("sim-normal").addEventListener("click", async () => {
 
 $("sim-runaway").addEventListener("click", async () => {
   const results = [];
+  const runawayStamp = Date.now();
   for (let i = 1; i <= 6; i += 1) {
     const res = await api("/api/authorize", {
       sessionId: SESSION_ID,
+      idempotencyKey: `sim-runaway-${runawayStamp}-${i}`,
       merchantId: "qwen-api-gateway",
       amountCents: 1000,
       track: "Agent Pay",
@@ -207,6 +210,7 @@ $("sim-runaway").addEventListener("click", async () => {
 $("sim-injection").addEventListener("click", async () => {
   const res = await api("/api/authorize", {
     sessionId: SESSION_ID,
+    idempotencyKey: `sim-injection-${Date.now()}`,
     merchantId: "qwen-api-gateway",
     amountCents: 9900,
     track: "Agent Pay",
@@ -234,6 +238,7 @@ $("sim-double").addEventListener("click", async () => {
 $("sim-hitl").addEventListener("click", async () => {
   const res = await api("/api/authorize", {
     sessionId: SESSION_ID,
+    idempotencyKey: `sim-hitl-${Date.now()}`,
     merchantId: "compute-gpu-node",
     amountCents: 28000,
     track: "Machine Pay",

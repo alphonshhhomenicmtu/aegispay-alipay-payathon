@@ -23,7 +23,7 @@ mcp_server: node src/mcp-server.mjs
 1. **Deterministic Spend-Cap Circuit Breakers (确定性消费熔断)**
    - Enforces per-transaction cap (`perTxCapCents`), rolling 24h cap (`dailyCapCents`), 60-second velocity limit (`maxTxPerMinute`), and merchant/category allowlists & denylists.
 2. **Idempotent Payment-Intent Ledger (幂等防重与并发锁)**
-   - Synchronous in-flight lock + SHA-256 payload-bound idempotency ledger blocks concurrent double-charge retries (`ERR_DUPLICATE_INTENT`).
+   - Requires a non-empty `idempotencyKey` (a missing or blank key is rejected). A synchronous in-flight spend reservation plus a SHA-256 payload-bound ledger blocks concurrent double-charge and cap races (`ERR_DUPLICATE_INTENT`, `ERR_VALIDATION`).
 3. **Real-Time Risk & Prompt-Injection Guard (实时风控与提示词注入拦截)**
    - Scans untrusted merchant descriptions/memos for prompt-injection attacks (EN/CN) and abnormal price spikes vs historical merchant medians (`ERR_PROMPT_INJECTION`, `ERR_PRICE_SPIKE`).
    - Routes medium/high-value or elevated-risk orders to an explicit **Human-in-the-Loop (HITL) Confirmation Gate** (`ERR_HIGH_RISK_CONFIRM_REQUIRED`).

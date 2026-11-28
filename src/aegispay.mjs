@@ -79,10 +79,19 @@ export class AegisPayEngine {
 
   /**
    * Authorize and execute an autonomous agent payment, or route to HITL / block on policy/risk violation.
+   * Client JSON cannot set HITL approval. Only confirmPendingPayment passes serverHitlApproved.
    * @param {object} intent
+   * @param {{ serverHitlApproved?: boolean }} [internal]
    */
-  async authorizeAgentPayment(intent) {
+  async authorizeAgentPayment(intent, internal = {}) {
+    const serverHitlApproved = internal.serverHitlApproved === true;
     const normalized = this.normalizeIntent(intent);
+    if (!normalized.idempotencyKey) {
+      throw new AegisPayError(
+        ErrorCodes.ERR_VALIDATION,
+        "idempotencyKey is required and must be a non-empty string"
+      );
+    }
     const payloadHash = this.policyEngine.hashIntentPayload(normalized);
     const lock = this.policyEngine.acquireIdempotencyLock(normalized.idempotencyKey, payloadHash);
 
@@ -102,6 +111,7 @@ export class AegisPayEngine {
       };
     }
 
+    let spendReserved = false;
     try {
       // 1. Deterministic Spend-Cap & Allowlist/Denylist & Velocity Enforcement
       this.policyEngine.enforcePolicy(normalized);
@@ -119,8 +129,8 @@ export class AegisPayEngine {
         );
       }
 
-      // 3. Human-in-the-Loop Confirmation Gate (unless already confirmed via confirmationToken)
-      if (risk.decision === "REQUIRE_CONFIRMATION" && !intent._hitlApproved) {
+      // 3. Human-in-the-Loop Confirmation Gate. Client field _hitlApproved is ignored.
+      if (risk.decision === "REQUIRE_CONFIRMATION" && !serverHitlApproved) {
         const confirmationId = `hitl_${crypto.randomBytes(6).toString("hex")}`;
         this.pendingConfirmations.set(confirmationId, {
           confirmationId,
@@ -148,6 +158,10 @@ export class AegisPayEngine {
           budget: this.policyEngine.getBudgetSnapshot()
         };
       }
+
+      // Hold daily spend and velocity before the adapter await so parallel auths cannot all pass.
+      this.policyEngine.enforcePolicy(normalized, Date.now(), { reserve: true });
+      spendReserved = true;
 
       // 4. Execute via Alipay AI-Pay Adapter (Sandbox or Live)
       const intentId = `ap_${crypto.randomBytes(8).toString("hex")}`;
@@ -177,6 +191,7 @@ export class AegisPayEngine {
       });
 
       this.policyEngine.commitSettlement(normalized.idempotencyKey, payloadHash, receipt);
+      spendReserved = false;
       this.riskGuard.recordMerchantPrice(normalized.merchantId, normalized.amountCents);
 
       this.logAudit({
@@ -206,6 +221,7 @@ export class AegisPayEngine {
       });
       throw err;
     } finally {
+      if (spendReserved) this.policyEngine.releaseSpendReservation(normalized.idempotencyKey);
       this.policyEngine.releaseIdempotencyLock(normalized.idempotencyKey);
     }
   }
@@ -237,7 +253,7 @@ export class AegisPayEngine {
     }
 
     record.status = "APPROVED";
-    return this.authorizeAgentPayment({ ...record.intent, _hitlApproved: true });
+    return this.authorizeAgentPayment(record.intent, { serverHitlApproved: true });
   }
 
   /**
@@ -290,13 +306,14 @@ export class AegisPayEngine {
     if (!raw.merchantId || typeof raw.merchantId !== "string") {
       throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "merchantId is required");
     }
+    const idempotencyKey = typeof raw.idempotencyKey === "string" ? raw.idempotencyKey.trim() : "";
     const amountCents = Number(raw.amountCents);
     if (!Number.isInteger(amountCents) || amountCents <= 0) {
       throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "amountCents must be a positive integer");
     }
     return {
       sessionId: raw.sessionId || "default-session",
-      idempotencyKey: raw.idempotencyKey || `idem_${crypto.randomBytes(8).toString("hex")}`,
+      idempotencyKey,
       merchantId: raw.merchantId.trim(),
       merchantName: (raw.merchantName || raw.merchantId).trim(),
       category: (raw.category || "ai-service").trim(),
