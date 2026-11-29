@@ -1,6 +1,6 @@
 {
   "name": "aegispay-skill",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "AegisPay Skill (智付盾) — Autonomous Agent Payment Skill, Spend-Policy Guard & MCP Server for Alipay AI Pay PAYATHON 2026",
   "type": "module",
   "main": "src/aegispay.mjs",
@@ -20,5 +20,8 @@
     "spend-policy",
     "prompt-injection-guard"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
 }

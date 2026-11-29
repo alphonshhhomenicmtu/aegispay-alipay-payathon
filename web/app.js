@@ -53,13 +53,16 @@ function renderState(state) {
     hitlList.textContent = "No pending high-risk confirmations.";
   } else {
     hitlList.className = "";
-    hitlList.innerHTML = "";
+    hitlList.replaceChildren();
     for (const item of b.pendingConfirmations) {
       const row = document.createElement("div");
       row.className = "hitl-item";
 
+      // textContent only: merchant/session strings are attacker-influenced and must never be parsed as HTML.
       const info = document.createElement("div");
-      info.innerHTML = `<strong>${item.intent.merchantId}</strong> · ${formatYuan(item.intent.amountCents)} (Risk ${item.risk.riskScore}/100)`;
+      const strong = document.createElement("strong");
+      strong.textContent = String(item.intent.merchantId);
+      info.append(strong, document.createTextNode(` · ${formatYuan(item.intent.amountCents)} (Risk ${Number(item.risk.riskScore)}/100)`));
 
       const actions = document.createElement("div");
       actions.className = "hitl-actions";
@@ -94,9 +97,16 @@ function renderState(state) {
   const logs = state.auditLog || [];
   $("audit-count").textContent = `${logs.length} events`;
   if (logs.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No audit events yet.</td></tr>';
+    tbody.replaceChildren();
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "empty-cell";
+    td.textContent = "No audit events yet.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
   } else {
-    tbody.innerHTML = "";
+    tbody.replaceChildren();
     for (const log of logs) {
       const tr = document.createElement("tr");
       const badgeClass =
@@ -105,14 +115,24 @@ function renderState(state) {
           : log.status === "PENDING_CONFIRMATION" || log.status === "REQUIRE_CONFIRMATION"
             ? "badge-hitl"
             : "badge-block";
-      tr.innerHTML = `
-        <td>${(log.timestamp || "").slice(11, 19)}</td>
-        <td>${log.action || "-"}</td>
-        <td>${log.merchantId || log.sessionId || "-"}</td>
-        <td>${log.amountCents ? formatYuan(log.amountCents) : "-"}</td>
-        <td>${log.riskScore ?? "-"}</td>
-        <td><span class="badge ${badgeClass}">${log.status}${log.code ? ` (${log.code})` : ""}</span></td>
-      `;
+      const cells = [
+        String(log.timestamp || "").slice(11, 19),
+        String(log.action || "-"),
+        String(log.merchantId || log.sessionId || "-"),
+        log.amountCents ? formatYuan(log.amountCents) : "-",
+        String(log.riskScore ?? "-")
+      ];
+      for (const text of cells) {
+        const td = document.createElement("td");
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      const statusTd = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = `badge ${badgeClass}`;
+      badge.textContent = `${log.status}${log.code ? ` (${log.code})` : ""}`;
+      statusTd.appendChild(badge);
+      tr.appendChild(statusTd);
       tbody.appendChild(tr);
     }
   }

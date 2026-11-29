@@ -25,8 +25,20 @@ function snapshotEnv() {
     ALIPAY_SANDBOX_MODE: process.env.ALIPAY_SANDBOX_MODE,
     ALIPAY_APP_ID: process.env.ALIPAY_APP_ID,
     ALIPAY_PRIVATE_KEY: process.env.ALIPAY_PRIVATE_KEY,
-    ALIPAY_GATEWAY_URL: process.env.ALIPAY_GATEWAY_URL
+    ALIPAY_GATEWAY_URL: process.env.ALIPAY_GATEWAY_URL,
+    ALIPAY_PUBLIC_KEY: process.env.ALIPAY_PUBLIC_KEY
   };
+}
+
+// Simulated Alipay platform key pair: the gateway signs responses with it,
+// and the adapter verifies with ALIPAY_PUBLIC_KEY.
+const ALIPAY_PLATFORM = generateRsaPem();
+
+function signedGatewayText(responseKey, node, platformPrivatePem = ALIPAY_PLATFORM.privateKey) {
+  const raw = JSON.stringify(node);
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(raw, "utf8");
+  return `{"${responseKey}":${raw},"sign":"${signer.sign(platformPrivatePem, "base64")}"}`;
 }
 
 function restoreEnv(prev) {
@@ -131,6 +143,7 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
     process.env.ALIPAY_SANDBOX_MODE = "false";
     process.env.ALIPAY_APP_ID = "2026000000000001";
     process.env.ALIPAY_PRIVATE_KEY = privateKey;
+    process.env.ALIPAY_PUBLIC_KEY = ALIPAY_PLATFORM.publicKey;
     delete process.env.ALIPAY_GATEWAY_URL;
     let captured;
     const fetchImpl = async (url, init) => {
@@ -139,15 +152,13 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
         ok: true,
         status: 200,
         async text() {
-          return JSON.stringify({
-            alipay_trade_pay_response: {
-              code: "10000",
-              msg: "Success",
-              trade_no: "2026112722001400000001",
-              out_trade_no: "ap_intent_29",
-              trade_status: "TRADE_SUCCESS"
-            },
-            sign: "ignored-by-adapter"
+          return signedGatewayText("alipay_trade_pay_response", {
+            code: "10000",
+            msg: "Success",
+            trade_no: "2026112722001400000001",
+            out_trade_no: "ap_intent_29",
+            total_amount: "12.34",
+            trade_status: "TRADE_SUCCESS"
           });
         }
       };
@@ -198,6 +209,7 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
     process.env.ALIPAY_SANDBOX_MODE = "false";
     process.env.ALIPAY_APP_ID = "2026000000000002";
     process.env.ALIPAY_PRIVATE_KEY = privateKey;
+    process.env.ALIPAY_PUBLIC_KEY = ALIPAY_PLATFORM.publicKey;
     process.env.ALIPAY_GATEWAY_URL = "https://openapi.alipay.com/gateway.do";
     let captured;
     const fetchImpl = async (url, init) => {
@@ -206,14 +218,12 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
         ok: true,
         status: 200,
         async text() {
-          return JSON.stringify({
-            alipay_trade_precreate_response: {
-              code: "10000",
-              msg: "Success",
-              trade_no: "2026112722001400000099",
-              out_trade_no: "ap_intent_29",
-              qr_code: "https://qr.alipay.com/example"
-            }
+          return signedGatewayText("alipay_trade_precreate_response", {
+            code: "10000",
+            msg: "Success",
+            trade_no: "2026112722001400000099",
+            out_trade_no: "ap_intent_29",
+            qr_code: "https://qr.alipay.com/example"
           });
         }
       };
@@ -247,6 +257,7 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
     process.env.ALIPAY_SANDBOX_MODE = "false";
     process.env.ALIPAY_APP_ID = "2026000000000003";
     process.env.ALIPAY_PRIVATE_KEY = headerless;
+    process.env.ALIPAY_PUBLIC_KEY = ALIPAY_PLATFORM.publicKey;
     const fetchImpl = async (_url, init) => {
       const form = decodeForm(init.body);
       const verifier = crypto.createVerify("RSA-SHA256");
@@ -257,13 +268,11 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
         ok: true,
         status: 200,
         async text() {
-          return JSON.stringify({
-            alipay_trade_precreate_response: {
-              code: "10000",
-              msg: "Success",
-              trade_no: "T-HEADERLESS",
-              out_trade_no: "ap_intent_29"
-            }
+          return signedGatewayText("alipay_trade_precreate_response", {
+            code: "10000",
+            msg: "Success",
+            trade_no: "T-HEADERLESS",
+            out_trade_no: "ap_intent_29"
           });
         }
       };
@@ -285,12 +294,18 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
     process.env.ALIPAY_SANDBOX_MODE = "false";
     process.env.ALIPAY_APP_ID = "2026000000000004";
     process.env.ALIPAY_PRIVATE_KEY = privateKey;
+    process.env.ALIPAY_PUBLIC_KEY = ALIPAY_PLATFORM.publicKey;
 
     const scripted = (impl) => new AlipayAdapter({ simulatedLatencyMs: 0, fetchImpl: impl, now: () => FIXED_NOW });
     const jsonResponse = (status, obj) => async () => ({
       ok: status >= 200 && status < 300,
       status,
       async text() {
+        const keys = Object.keys(obj);
+        // Success bodies are signed like the real gateway; error bodies stay plain.
+        if (keys.length === 1 && keys[0].endsWith("_response") && obj[keys[0]].code === "10000") {
+          return signedGatewayText(keys[0], obj[keys[0]]);
+        }
         return JSON.stringify(obj);
       }
     });
@@ -394,23 +409,22 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
     }
   });
 
-  it("43. alipay.trade.precreate code 10000 with qr_code and no trade_no succeeds", async () => {
+  it("43. alipay.trade.precreate code 10000 with qr_code and no trade_no succeeds as WAIT_BUYER_PAY", async () => {
     const prev = snapshotEnv();
     const { privateKey } = generateRsaPem();
     process.env.ALIPAY_SANDBOX_MODE = "false";
     process.env.ALIPAY_APP_ID = "2026000000000043";
     process.env.ALIPAY_PRIVATE_KEY = privateKey;
+    process.env.ALIPAY_PUBLIC_KEY = ALIPAY_PLATFORM.publicKey;
     const fetchImpl = async () => ({
       ok: true,
       status: 200,
       async text() {
-        return JSON.stringify({
-          alipay_trade_precreate_response: {
-            code: "10000",
-            msg: "Success",
-            out_trade_no: "ap_intent_29",
-            qr_code: "https://qr.alipay.com/bax_sandbox_demo"
-          }
+        return signedGatewayText("alipay_trade_precreate_response", {
+          code: "10000",
+          msg: "Success",
+          out_trade_no: "ap_intent_29",
+          qr_code: "https://qr.alipay.com/bax_sandbox_demo"
         });
       }
     });
@@ -421,7 +435,8 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
       assert.equal(settled.qrCode, "https://qr.alipay.com/bax_sandbox_demo");
       assert.equal(settled.outTradeNo, "ap_intent_29");
       assert.equal(settled.tradeNo, "ap_intent_29");
-      assert.equal(settled.status, "TRADE_SUCCESS");
+      // Red-team fix: a precreate QR code is not a paid trade.
+      assert.equal(settled.status, "WAIT_BUYER_PAY");
     } finally {
       restoreEnv(prev);
     }
@@ -433,6 +448,7 @@ describe("AlipayAdapter RSA2 live gateway", { concurrency: false }, () => {
     process.env.ALIPAY_SANDBOX_MODE = "false";
     process.env.ALIPAY_APP_ID = "2026000000000006";
     process.env.ALIPAY_PRIVATE_KEY = privateKey;
+    process.env.ALIPAY_PUBLIC_KEY = ALIPAY_PLATFORM.publicKey;
     let calls = 0;
     try {
       const adapter = new AlipayAdapter({

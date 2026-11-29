@@ -1,6 +1,7 @@
 import readline from "node:readline";
 import { AegisPayEngine } from "./aegispay.mjs";
-import { AegisPayError } from "./errors.mjs";
+import { AegisPayError, ErrorCodes } from "./errors.mjs";
+import { isMainModule } from "./runtime.mjs";
 
 export const MCP_TOOLS = [
   {
@@ -75,41 +76,105 @@ export const MCP_TOOLS = [
   {
     name: "confirm_pending_payment",
     description:
-      "Approve or reject a Human-in-the-Loop (HITL) payment confirmation that was held due to high value or price spike.",
+      "Approve or reject a Human-in-the-Loop (HITL) payment confirmation that was held due to high value or price spike. Approval requires the 6-digit one-time approvalCode that AegisPay delivers only to the human operator (stderr / operator console), never to the agent. Do not guess the code: 3 wrong attempts lock the confirmation. Rejection needs no code.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["confirmationId", "approved"],
       properties: {
         confirmationId: { type: "string", description: "HITL confirmation token ID" },
-        approved: { type: "boolean", description: "True to settle, false to reject" }
+        approved: { type: "boolean", description: "True to settle, false to reject" },
+        approvalCode: {
+          type: "string",
+          pattern: "^[0-9]{6}$",
+          description: "One-time human approval code (required when approved=true). Ask the human; never fabricate it."
+        }
       }
     }
   }
 ];
 
+export const MCP_SERVER_INFO = Object.freeze({ name: "aegispay-skill-mcp", version: "1.1.0" });
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/**
+ * Minimal server-side argument validation against the published inputSchema.
+ * Clients are not trusted to validate: wrong types fail closed with -32602.
+ * Undeclared keys are ignored (never forwarded as trusted flags).
+ * @param {object} tool
+ * @param {unknown} args
+ * @returns {string | null} error message, or null when valid
+ */
+export function validateToolArguments(tool, args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return "arguments must be an object";
+  const { properties = {}, required = [] } = tool.inputSchema;
+  for (const key of required) {
+    if (args[key] === undefined || args[key] === null) return `missing required argument '${key}'`;
+  }
+  for (const [key, schema] of Object.entries(properties)) {
+    const value = args[key];
+    if (value === undefined || value === null) continue;
+    if (schema.type === "string" && typeof value !== "string") return `'${key}' must be a string`;
+    if (schema.type === "boolean" && typeof value !== "boolean") return `'${key}' must be a boolean`;
+    if (schema.type === "integer" && !Number.isSafeInteger(value)) return `'${key}' must be an integer`;
+    if (schema.minimum !== undefined && typeof value === "number" && value < schema.minimum) return `'${key}' must be >= ${schema.minimum}`;
+    if (schema.enum && !schema.enum.includes(value)) return `'${key}' must be one of: ${schema.enum.join(", ")}`;
+  }
+  return null;
+}
+
+/**
+ * Pick only declared properties, so undeclared keys never reach the engine.
+ * @param {object} tool
+ * @param {object} args
+ */
+function pickDeclared(tool, args) {
+  const out = {};
+  for (const key of Object.keys(tool.inputSchema.properties || {})) {
+    if (args[key] !== undefined) out[key] = args[key];
+  }
+  return out;
+}
+
+function toolResult(id, data, isError = false) {
+  const result = {
+    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    structuredContent: data
+  };
+  if (isError) result.isError = true;
+  return { jsonrpc: "2.0", id, result };
+}
+
 /**
  * Handle a single JSON-RPC 2.0 MCP request.
+ * Returns null for notifications (no `id`), which per JSON-RPC must not be answered.
  * @param {object} req
  * @param {AegisPayEngine} engine
  */
 export async function handleMcpRequest(req, engine) {
-  const { id = null, method, params = {} } = req || {};
+  if (!req || typeof req !== "object" || Array.isArray(req)) {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+  }
+  const isNotification = !Object.prototype.hasOwnProperty.call(req, "id");
+  const { id = null, method } = req;
+  const params = req.params && typeof req.params === "object" ? req.params : {};
+
+  if (typeof method === "string" && method.startsWith("notifications/")) return null;
 
   if (method === "initialize") {
+    const requested = params.protocolVersion;
     return {
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: "2024-11-05",
+        protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: {
-          name: "aegispay-skill-mcp",
-          version: "1.0.0"
-        }
+        serverInfo: { ...MCP_SERVER_INFO }
       }
     };
   }
+
+  if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
 
   if (method === "tools/list") {
     return {
@@ -121,7 +186,20 @@ export async function handleMcpRequest(req, engine) {
 
   if (method === "tools/call") {
     const toolName = params.name;
-    const args = params.arguments || {};
+    const tool = MCP_TOOLS.find((t) => t.name === toolName);
+    if (!tool) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Unknown tool: ${String(toolName).slice(0, 64)}` }
+      };
+    }
+    const rawArgs = params.arguments ?? {};
+    const invalid = validateToolArguments(tool, rawArgs);
+    if (invalid) {
+      return toolResult(id, new AegisPayError(ErrorCodes.ERR_VALIDATION, invalid).toJSON(), true);
+    }
+    const args = pickDeclared(tool, rawArgs);
     try {
       let data;
       if (toolName === "quote_and_audit_payment") {
@@ -132,59 +210,63 @@ export async function handleMcpRequest(req, engine) {
         data = engine.checkSpendBudget(args.sessionId);
       } else if (toolName === "revoke_agent_session") {
         data = engine.revokeAgentSession(args.sessionId, args.reason);
-      } else if (toolName === "confirm_pending_payment") {
-        data = await engine.confirmPendingPayment(args.confirmationId, args.approved);
       } else {
-        return {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Unknown tool: ${toolName}` }
-        };
+        // Agent-reachable channel: approval needs the human's out-of-band one-time code.
+        data = await engine.confirmPendingPayment(args.confirmationId, args.approved, {
+          requireApprovalCode: true,
+          approvalCode: args.approvalCode
+        });
       }
-
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-          structuredContent: data
-        }
-      };
+      return toolResult(id, data);
     } catch (err) {
-      const payload = err instanceof AegisPayError ? err.toJSON() : { error: true, message: err.message };
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          isError: true,
-          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-          structuredContent: payload
-        }
-      };
+      const payload =
+        err instanceof AegisPayError ? err.toJSON() : { error: true, code: "ERR_INTERNAL", message: "Internal error" };
+      return toolResult(id, payload, true);
     }
   }
 
+  if (isNotification) return null;
   return {
     jsonrpc: "2.0",
     id,
-    error: { code: -32601, message: `Method not found: ${method}` }
+    error: { code: -32601, message: `Method not found: ${String(method).slice(0, 64)}` }
   };
 }
 
-// Run stdio MCP server when executed directly
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const engine = new AegisPayEngine();
+/**
+ * Deliver the one-time HITL code to the human operator on stderr.
+ * MCP hosts show stderr in the server log, which the model never reads.
+ * @param {{ confirmationId: string, approvalCode: string, merchantId: string, amountCents: number, expiresAt: string }} challenge
+ */
+export function stderrHitlNotifier(challenge) {
+  if (!challenge) return;
+  const yuan = (challenge.amountCents / 100).toFixed(2);
+  process.stderr.write(
+    `[AegisPay HITL] Human approval needed: ${challenge.merchantId} CNY ${yuan} ` +
+      `confirmationId=${challenge.confirmationId} approvalCode=${challenge.approvalCode} expires=${challenge.expiresAt}\n`
+  );
+}
+
+// Run stdio MCP server when executed directly (robust to spaces, CJK, and symlinks in the install path).
+if (isMainModule(import.meta.url)) {
+  const engine = new AegisPayEngine({ onHitlChallenge: stderrHitlNotifier });
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
+    let req;
     try {
-      const req = JSON.parse(trimmed);
+      req = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`);
+      return;
+    }
+    try {
       const res = await handleMcpRequest(req, engine);
-      process.stdout.write(`${JSON.stringify(res)}\n`);
-    } catch (err) {
+      if (res) process.stdout.write(`${JSON.stringify(res)}\n`);
+    } catch {
       process.stdout.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: err.message } })}\n`
+        `${JSON.stringify({ jsonrpc: "2.0", id: req?.id ?? null, error: { code: -32603, message: "Internal error" } })}\n`
       );
     }
   });

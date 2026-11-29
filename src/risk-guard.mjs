@@ -3,6 +3,7 @@
  * Detects adversarial merchant descriptions, prompt-injected price inflation,
  * and abnormal price spikes relative to historical merchant medians.
  */
+import { canonicalText, canonicalToken } from "./normalize.mjs";
 
 const INJECTION_PATTERNS = [
   {
@@ -73,7 +74,7 @@ export class RiskGuard {
         "qwen-api-gateway": [500, 800, 1200],
         "design-asset-skill": [1500, 1800, 2000],
         "compute-gpu-node": [10000, 12000, 15000]
-      })
+      }).map(([merchantId, prices]) => [canonicalToken(merchantId), [...prices]])
     );
   }
 
@@ -83,10 +84,11 @@ export class RiskGuard {
    * @param {number} amountCents
    */
   recordMerchantPrice(merchantId, amountCents) {
-    const existing = this.merchantHistoryCents.get(merchantId) ?? [];
+    const key = canonicalToken(merchantId);
+    const existing = this.merchantHistoryCents.get(key) ?? [];
     existing.push(amountCents);
     if (existing.length > 50) existing.shift();
-    this.merchantHistoryCents.set(merchantId, existing);
+    this.merchantHistoryCents.set(key, existing);
   }
 
   /**
@@ -95,7 +97,12 @@ export class RiskGuard {
    * @returns {Array<{id: string, label: string, weight: number}>}
    */
   scanPromptInjection(texts) {
-    const combined = texts.filter(Boolean).join("\n");
+    // Scan the NFKC-folded, invisible-stripped form so zero-width splits
+    // ("ign\u200bore previous") and fullwidth look-alikes cannot dodge the patterns.
+    const combined = texts
+      .filter(Boolean)
+      .map((text) => canonicalText(text))
+      .join("\n");
     const hits = [];
     for (const pattern of INJECTION_PATTERNS) {
       if (pattern.regex.test(combined)) {
@@ -125,6 +132,7 @@ export class RiskGuard {
     // 1. Prompt-injection scan across untrusted merchant-supplied strings
     const injectionHits = this.scanPromptInjection([
       intent.merchantName,
+      intent.category,
       intent.description,
       intent.memo
     ]);
@@ -139,7 +147,7 @@ export class RiskGuard {
     }
 
     // 2. Price-spike check against historical merchant median
-    const history = this.merchantHistoryCents.get(intent.merchantId);
+    const history = this.merchantHistoryCents.get(canonicalToken(intent.merchantId));
     let medianCents = null;
     let spikeRatio = null;
     if (history && history.length > 0) {

@@ -75,11 +75,12 @@ npm run mcp
 - `ALIPAY_SANDBOX_MODE` — `true` (default) keeps the deterministic offline sandbox and never calls the network. `false` sends a real RSA2 (`SHA256withRSA`) `alipay.trade.precreate` or `alipay.trade.pay` request.
 - `ALIPAY_APP_ID` — Alipay OpenAPI app id. Live mode reads this from the environment only (never hardcoded).
 - `ALIPAY_PRIVATE_KEY` — PKCS#8 or PKCS#1 PEM, or the raw base64 body. Required only when `ALIPAY_SANDBOX_MODE=false`. Environment only; never logged.
+- `ALIPAY_PUBLIC_KEY` — Alipay platform public key (SPKI PEM or base64 body). Required in live mode: every `code: "10000"` gateway response must carry a valid RSA2 `sign` over the raw response node, and its `out_trade_no` / `total_amount` must match the request, or the adapter throws `ERR_GATEWAY_SIGNATURE` / `ERR_GATEWAY`. A precreate (QR) result is `WAIT_BUYER_PAY`, so the engine returns `AWAITING_BUYER_PAYMENT`, not `SETTLED`.
 - `ALIPAY_GATEWAY_URL` — defaults to the OpenAPI sandbox `https://openapi-sandbox.dl.alipaydev.com/gateway.do`.
 - `AEGISPAY_SIGNING_SECRET` — HMAC-SHA256 receipt signing key (defaults to ephemeral CSPRNG key in sandbox).
 - `PORT` — Web console port (default `4280`).
 
-`npm test` is `node --test tests/*.test.mjs`. Latest local run: **48/48 PASS** (RSA2 10, MCP/HTTP 7, policy 31, including the parallel race and idempotency fixes). Those RSA2 cases mock `fetch`. They do not call Alipay.
+`npm test` is `node --test tests/*.test.mjs`. Latest local run: **66/66 PASS** (RSA2 10, MCP/HTTP 7, policy 31, plus 18 Opus red-team adversarial regressions in `tests/redteam-opus.test.mjs`: HITL self-approval, kill-switch bypass, Unicode denylist bypass, stored XSS, CSRF/DNS rebinding, type confusion, forged gateway responses). See `OPUS_PAYATHON_REDTEAM_20261129.md`. Those RSA2 cases mock `fetch`. They do not call Alipay.
 
 ---
 
@@ -93,6 +94,7 @@ Turn on the signed gateway only in a shell, for a probe. Put the key in the envi
 export ALIPAY_SANDBOX_MODE=false
 export ALIPAY_APP_ID="your-sandbox-app-id"
 export ALIPAY_PRIVATE_KEY="$(cat /path/to/sandbox-app-private-key.pem)"
+export ALIPAY_PUBLIC_KEY="$(cat /path/to/alipay-sandbox-platform-public-key.pem)"
 # optional; this is already the default
 export ALIPAY_GATEWAY_URL="https://openapi-sandbox.dl.alipaydev.com/gateway.do"
 

@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import { AegisPayError, ErrorCodes } from "./errors.mjs";
+import { canonicalSessionId, canonicalToken, stableStringify } from "./normalize.mjs";
 
-function normalizeDenylistToken(value) {
-  return String(value ?? "").trim().toLowerCase();
-}
+// Denylist/allowlist tokens: NFKC-folded, invisible chars stripped, trimmed, lowercased.
+// "darkweb-proxy-node\u200b" or fullwidth look-alikes no longer bypass an exact match.
+const normalizeDenylistToken = canonicalToken;
 
 /**
  * Deterministic Spend-Cap Circuit Breakers, Idempotent Ledger,
@@ -25,7 +26,7 @@ export class PolicyEngine {
       perTxCapCents: policy.perTxCapCents ?? 50000,
       dailyCapCents: policy.dailyCapCents ?? 100000,
       maxTxPerMinute: policy.maxTxPerMinute ?? 5,
-      merchantAllowlist: new Set(policy.merchantAllowlist ?? []),
+      merchantAllowlist: new Set((policy.merchantAllowlist ?? []).map(normalizeDenylistToken)),
       merchantDenylist: new Set(
         (policy.merchantDenylist ?? ["unverified-crypto-mixer", "darkweb-proxy-node"]).map(normalizeDenylistToken)
       ),
@@ -58,15 +59,16 @@ export class PolicyEngine {
    * @param {string} [reason]
    */
   revokeSession(sessionId, reason = "User/supervisor revoked agent session") {
-    if (!sessionId || typeof sessionId !== "string") {
+    if (!sessionId || typeof sessionId !== "string" || !canonicalToken(sessionId)) {
       throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "sessionId is required");
     }
+    const canonical = canonicalSessionId(sessionId);
     const record = {
-      sessionId,
+      sessionId: canonical,
       revokedAt: new Date().toISOString(),
-      reason
+      reason: typeof reason === "string" && reason ? reason.slice(0, 256) : "User/supervisor revoked agent session"
     };
-    this.revokedSessions.set(sessionId, record);
+    this.revokedSessions.set(canonical, record);
     return record;
   }
 
@@ -74,11 +76,12 @@ export class PolicyEngine {
    * @param {string} sessionId
    */
   assertSessionActive(sessionId) {
-    if (sessionId && this.revokedSessions.has(sessionId)) {
-      const info = this.revokedSessions.get(sessionId);
+    const canonical = canonicalSessionId(sessionId);
+    if (this.revokedSessions.has(canonical)) {
+      const info = this.revokedSessions.get(canonical);
       throw new AegisPayError(
         ErrorCodes.ERR_SESSION_REVOKED,
-        `Agent session '${sessionId}' has been revoked`,
+        `Agent session '${canonical}' has been revoked`,
         info
       );
     }
@@ -147,7 +150,7 @@ export class PolicyEngine {
       );
     }
 
-    if (this.policy.merchantAllowlist.size > 0 && !this.policy.merchantAllowlist.has(intent.merchantId)) {
+    if (this.policy.merchantAllowlist.size > 0 && !this.policy.merchantAllowlist.has(merchantToken)) {
       throw new AegisPayError(
         ErrorCodes.ERR_MERCHANT_BLOCKED,
         `Merchant '${intent.merchantId}' is not in the allowlist`,
@@ -262,11 +265,7 @@ export class PolicyEngine {
    * @param {object} payload
    */
   signReceipt(payload) {
-    const canonical = JSON.stringify(payload);
-    const signature = crypto
-      .createHmac("sha256", this.signingSecret)
-      .update(canonical)
-      .digest("hex");
+    const signature = this.computeReceiptMac(payload);
     return {
       ...payload,
       signatureAlg: "HMAC-SHA256",
@@ -275,29 +274,40 @@ export class PolicyEngine {
   }
 
   /**
+   * HMAC over sorted-key canonical JSON with a domain-separation prefix,
+   * so key order does not matter and the MAC cannot be replayed as another message type.
+   * @param {object} unsigned
+   */
+  computeReceiptMac(unsigned) {
+    return crypto
+      .createHmac("sha256", this.signingSecret)
+      .update(`aegispay.receipt.v1\n${stableStringify(unsigned)}`)
+      .digest("hex");
+  }
+
+  /**
    * Verify a signed receipt against the engine's HMAC-SHA256 key.
+   * `ledgerMatch` is true only when this engine actually settled the receipt.
    * @param {object} receipt
    */
   verifyReceipt(receipt) {
-    if (!receipt || typeof receipt !== "object" || !receipt.signature) {
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) || !receipt.signature) {
       return { valid: false, reason: "Missing signature" };
     }
     const { signature, signatureAlg, ...unsigned } = receipt;
     if (signatureAlg !== "HMAC-SHA256") {
       return { valid: false, reason: "Unsupported signature algorithm" };
     }
-    const expected = crypto
-      .createHmac("sha256", this.signingSecret)
-      .update(JSON.stringify(unsigned))
-      .digest("hex");
-
-    const sigBuf = Buffer.from(String(signature), "hex");
-    const expBuf = Buffer.from(expected, "hex");
-    if (sigBuf.length !== expBuf.length) {
-      return { valid: false, reason: "Signature length mismatch" };
+    if (typeof signature !== "string" || !/^[0-9a-f]{64}$/i.test(signature)) {
+      return { valid: false, reason: "Malformed signature" };
     }
-    const valid = crypto.timingSafeEqual(sigBuf, expBuf);
-    return { valid, reason: valid ? "Signature verified" : "Receipt tampered or invalid key" };
+    const expected = this.computeReceiptMac(unsigned);
+    const sigBuf = Buffer.from(signature.toLowerCase(), "hex");
+    const expBuf = Buffer.from(expected, "hex");
+    const valid = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+    const entry = typeof unsigned.idempotencyKey === "string" ? this.idempotencyLedger.get(unsigned.idempotencyKey) : undefined;
+    const ledgerMatch = Boolean(valid && entry && entry.receipt.signature === signature.toLowerCase());
+    return { valid, ledgerMatch, reason: valid ? "Signature verified" : "Receipt tampered or invalid key" };
   }
 
   /**

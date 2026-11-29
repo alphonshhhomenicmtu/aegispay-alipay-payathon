@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Package a minimal Alipay Skill Pay ZIP. skill.md sits at the archive root.
-# Includes skill.md, package.json, README.md, src/*.mjs, and web/index.html, app.js, styles.css.
-# Never packs node_modules, .env, tests, docs, or a private key.
+# Includes skill.md, package.json, README.md, src/*.mjs, tests/*.test.mjs (so judges can run
+# `npm test` straight from the unzipped skill), and web/index.html, app.js, styles.css.
+# Never packs node_modules, .env, docs, or a private key.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,16 +28,22 @@ for path in "${need[@]}"; do
 done
 shopt -s nullglob
 sources=("$ROOT"/src/*.mjs)
+tests=("$ROOT"/tests/*.test.mjs)
 shopt -u nullglob
 if [[ ${#sources[@]} -eq 0 ]]; then
   echo "src/ has no .mjs files" >&2
   exit 1
 fi
+if [[ ${#tests[@]} -eq 0 ]]; then
+  echo "tests/ has no .test.mjs files" >&2
+  exit 1
+fi
 
 pack="$STAGE/pack"
-mkdir -p "$pack/src" "$pack/web"
+mkdir -p "$pack/src" "$pack/web" "$pack/tests"
 cp "$ROOT/skill.md" "$ROOT/package.json" "$ROOT/README.md" "$pack/"
 cp "${sources[@]}" "$pack/src/"
+cp "${tests[@]}" "$pack/tests/"
 cp "$ROOT/web/index.html" "$ROOT/web/app.js" "$ROOT/web/styles.css" "$pack/web/"
 
 # The live server mounts web/ at /. A file opened from the unzipped tree
@@ -79,6 +86,7 @@ if bad:
     raise SystemExit("refusing to pack:\n" + "\n".join(bad))
 allowed = {"skill.md", "package.json", "README.md", "web/index.html", "web/app.js", "web/styles.css"}
 allowed.update("src/" + p.name for p in (root / "src").glob("*.mjs"))
+allowed.update("tests/" + p.name for p in (root / "tests").glob("*.test.mjs"))
 found = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
 extra = [name for name in found if name not in allowed]
 missing = sorted(allowed - set(found))
@@ -97,6 +105,7 @@ pack = Path(sys.argv[1])
 zip_path = Path(sys.argv[2])
 entries = ["skill.md", "package.json", "README.md", "web/index.html", "web/app.js", "web/styles.css"]
 entries.extend(sorted("src/" + p.name for p in (pack / "src").glob("*.mjs")))
+entries.extend(sorted("tests/" + p.name for p in (pack / "tests").glob("*.test.mjs")))
 
 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for rel in entries:
@@ -134,6 +143,7 @@ with zipfile.ZipFile(zip_path) as archive:
         not (
             name in {"skill.md", "SKILL.md", "package.json", "README.md"}
             or name.startswith("src/")
+            or (name.startswith("tests/") and name.endswith(".test.mjs"))
             or name in web_ok
         )
         for name in names

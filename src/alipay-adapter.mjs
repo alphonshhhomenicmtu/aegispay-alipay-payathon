@@ -72,6 +72,83 @@ export function loadAlipayPrivateKey(raw) {
   );
 }
 
+/**
+ * Load the Alipay platform public key (支付宝公钥) used to verify gateway responses.
+ * Accepts SPKI PEM or a headerless base64 body. Never echoes key material.
+ * @param {string} raw
+ */
+export function loadAlipayPublicKey(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    throw new AegisPayError(
+      ErrorCodes.ERR_ADAPTER_CONFIG,
+      "Production mode requires ALIPAY_PUBLIC_KEY (Alipay platform public key) to verify gateway responses"
+    );
+  }
+  const pem = trimmed.includes("BEGIN")
+    ? trimmed
+    : `-----BEGIN PUBLIC KEY-----\n${(trimmed.replace(/\s+/g, "").match(/.{1,64}/g) || []).join("\n")}\n-----END PUBLIC KEY-----`;
+  try {
+    const key = crypto.createPublicKey(pem);
+    if (key.asymmetricKeyType === "rsa") return key;
+  } catch {
+    // fall through to the generic error
+  }
+  throw new AegisPayError(ErrorCodes.ERR_ADAPTER_CONFIG, "ALIPAY_PUBLIC_KEY is not a usable RSA public key");
+}
+
+/**
+ * Verify an Alipay RSA2 (SHA256withRSA, Base64) signature.
+ * @param {string} content
+ * @param {string} signBase64
+ * @param {crypto.KeyObject | string} publicKey
+ */
+export function verifyAlipayRsa2(content, signBase64, publicKey) {
+  if (typeof signBase64 !== "string" || !signBase64) return false;
+  try {
+    const verifier = crypto.createVerify("RSA-SHA256");
+    verifier.update(content, "utf8");
+    return verifier.verify(publicKey, signBase64, "base64");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extract the exact raw JSON text of `"<responseKey>": { ... }` from the gateway body.
+ * Alipay signs these raw bytes, so re-serializing the parsed object would break verification.
+ * @param {string} text
+ * @param {string} responseKey
+ * @returns {string | null}
+ */
+export function extractAlipaySignedContent(text, responseKey) {
+  const marker = `"${responseKey}"`;
+  let idx = text.indexOf(marker);
+  if (idx < 0) return null;
+  idx = text.indexOf(":", idx + marker.length);
+  if (idx < 0) return null;
+  let start = idx + 1;
+  while (start < text.length && /\s/.test(text[start])) start += 1;
+  if (text[start] !== "{") return null;
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 function alipayUrlEncode(value) {
   return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
 }
@@ -183,9 +260,20 @@ export class AlipayAdapter {
       // A caller-supplied gatewayUrl must not redirect the signed request.
       this.appId = appId;
       this.gatewayUrl = process.env.ALIPAY_GATEWAY_URL || ALIPAY_SANDBOX_GATEWAY;
+      if (!/^https:\/\//i.test(this.gatewayUrl)) {
+        throw new AegisPayError(ErrorCodes.ERR_ADAPTER_CONFIG, "ALIPAY_GATEWAY_URL must use https");
+      }
       const loaded = loadAlipayPrivateKey(privateKey);
       Object.defineProperty(this, "privateKey", {
         value: loaded.key,
+        enumerable: false,
+        writable: false,
+        configurable: false
+      });
+      // Fail closed: a live adapter that cannot verify the gateway's RSA2 response signature
+      // would trust any MITM / spoofed "code 10000" body as a settled trade.
+      Object.defineProperty(this, "alipayPublicKey", {
+        value: loadAlipayPublicKey(process.env.ALIPAY_PUBLIC_KEY),
         enumerable: false,
         writable: false,
         configurable: false
@@ -306,6 +394,31 @@ export class AlipayAdapter {
         subMsg: node.sub_msg ?? ""
       });
     }
+
+    // Success is only trusted when Alipay's RSA2 response signature verifies over the raw node bytes.
+    const signedContent = extractAlipaySignedContent(text, responseKey);
+    if (!signedContent || !verifyAlipayRsa2(signedContent, payload.sign, this.alipayPublicKey)) {
+      throw new AegisPayError(ErrorCodes.ERR_GATEWAY_SIGNATURE, "Alipay gateway response signature verification failed", {
+        reason: "invalid_response_sign",
+        method
+      });
+    }
+
+    // Bind the response to this request: a signed response for another order or amount is rejected.
+    if (typeof node.out_trade_no === "string" && node.out_trade_no && node.out_trade_no !== biz.out_trade_no) {
+      throw new AegisPayError(ErrorCodes.ERR_GATEWAY, "Alipay response out_trade_no does not match the request", {
+        reason: "response_mismatch",
+        field: "out_trade_no",
+        method
+      });
+    }
+    if (node.total_amount !== undefined && String(node.total_amount) !== biz.total_amount) {
+      throw new AegisPayError(ErrorCodes.ERR_GATEWAY, "Alipay response total_amount does not match the request", {
+        reason: "response_mismatch",
+        field: "total_amount",
+        method
+      });
+    }
     const tradeNoFromGateway = typeof node.trade_no === "string" && node.trade_no.length > 0 ? node.trade_no : "";
     const outTradeNoFromGateway = typeof node.out_trade_no === "string" && node.out_trade_no.length > 0 ? node.out_trade_no : "";
     const qrCode = typeof node.qr_code === "string" && node.qr_code.length > 0 ? node.qr_code : undefined;
@@ -334,7 +447,13 @@ export class AlipayAdapter {
       track: params.track || "Agent Pay",
       amountCents: params.amountCents,
       currency: params.currency || "CNY",
-      status: node.trade_status || "TRADE_SUCCESS",
+      // precreate only creates a QR code; the buyer has not paid yet. Never fabricate TRADE_SUCCESS.
+      status:
+        typeof node.trade_status === "string" && node.trade_status
+          ? node.trade_status
+          : method === AlipayMethods.PAY
+            ? "TRADE_SUCCESS"
+            : "WAIT_BUYER_PAY",
       settledAt: new Date().toISOString()
     };
   }
