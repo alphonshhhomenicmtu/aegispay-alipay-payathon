@@ -82,6 +82,75 @@ export function canonicalToken(value) {
   return canonicalText(value).trim().toLowerCase();
 }
 
+// Cross-script confusables that NFKC does NOT fold (UTS #39 high-risk subset):
+// Cyrillic / Greek / Armenian letters that render identically to Latin in common UI fonts.
+const CONFUSABLE_PAIRS =
+  "аaвbеeһhіiјjкkмmоoрpсcѕsтtуyхxԁdԛqԝwӏlɡgАAВBЕEКKМMНHОOРPСCТTХXУYІIЈJЅSԌG" +
+  "αaβbεeιiκkνvοoρpτtυuχxγyΑAΒBΕEΖZΗHΙIΚKΜMΝNΟOΡPΤTΥYΧX" +
+  "օoսuհhոnաwզqցgıiȷj";
+const CONFUSABLES = new Map();
+for (let i = 0; i < CONFUSABLE_PAIRS.length; i += 2) {
+  CONFUSABLES.set(CONFUSABLE_PAIRS[i], CONFUSABLE_PAIRS[i + 1]);
+}
+const CONFUSABLE_RE = new RegExp(`[${Array.from(CONFUSABLES.keys()).join("")}]`, "gu");
+const COMBINING_MARK_RE = /\p{M}+/gu;
+
+/**
+ * Visual skeleton for security comparisons: NFKC + invisible strip, then NFKD with all combining
+ * marks dropped (so "i\u0307gnore" -> "ignore"), then Cyrillic/Greek/Armenian look-alikes folded to Latin.
+ * Never use this for display; it is lossy by design.
+ * @param {unknown} value
+ */
+export function confusableSkeleton(value) {
+  return canonicalText(value)
+    .normalize("NFKD")
+    .replace(COMBINING_MARK_RE, "")
+    .replace(CONFUSABLE_RE, (ch) => CONFUSABLES.get(ch) ?? ch)
+    .normalize("NFKC");
+}
+
+/**
+ * True when the text contains at least one word that mixes Latin with Cyrillic/Greek/Armenian letters
+ * (e.g. "Аlipay" with Cyrillic А): a classic homoglyph spoofing signal in merchant display names.
+ * @param {unknown} value
+ */
+export function hasMixedScriptWord(value) {
+  const text = canonicalText(value);
+  if (!/[\u0370-\u03FF\u0400-\u052F\u0530-\u058F]/u.test(text)) return false;
+  const words = text.match(/[\p{L}\p{M}]+/gu) ?? [];
+  return words.some(
+    (word) => /[A-Za-z]/.test(word) && /[\u0370-\u03FF\u0400-\u052F\u0530-\u058F]/u.test(word)
+  );
+}
+
+/**
+ * Skeleton comparison token used by deny/allow lists: confusable skeleton + trim + lowercase.
+ * "gаmbling" (Cyrillic а) and "Gambling\u0301" both map to "gambling".
+ * @param {unknown} value
+ */
+export function skeletonToken(value) {
+  return confusableSkeleton(value).trim().toLowerCase();
+}
+
+/**
+ * Strict positive safe-integer config value (fen, counts, ms). NaN / Infinity / strings / negatives
+ * would silently disable a numeric guard (`x > NaN` is always false), so the engine refuses to boot.
+ * @param {unknown} value
+ * @param {string} field
+ * @param {{ allowZero?: boolean }} [options]
+ */
+export function assertPositiveIntConfig(value, field, options = {}) {
+  const ok = Number.isSafeInteger(value) && (options.allowZero ? value >= 0 : value > 0);
+  if (!ok) {
+    throw new AegisPayError(
+      ErrorCodes.ERR_VALIDATION,
+      `Invalid spend-policy config '${field}': must be a ${options.allowZero ? "non-negative" : "positive"} safe integer`,
+      { field }
+    );
+  }
+  return value;
+}
+
 function fail(message, details = {}) {
   throw new AegisPayError(ErrorCodes.ERR_VALIDATION, message, details);
 }
@@ -180,11 +249,27 @@ export function parseRequestTimestampMs(value) {
  * @param {unknown} value
  * @returns {string}
  */
-export function stableStringify(value) {
+export function stableStringify(value, depth = 0) {
+  if (depth > 32) {
+    throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "Canonical JSON nesting too deep", { depth });
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    // JSON.stringify(NaN) === "null": without this, NaN/Infinity/null would collide in a MAC/hash.
+    throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "Non-finite number cannot be canonicalized", {
+      value: String(value)
+    });
+  }
+  if (typeof value === "bigint") {
+    throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "BigInt cannot be canonicalized; use integer fen numbers");
+  }
+  if (value !== null && typeof value === "object" && typeof value.toJSON === "function") {
+    // Dates (and other toJSON objects) have no own keys and would otherwise all hash as "{}".
+    return stableStringify(value.toJSON(), depth + 1);
+  }
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item ?? null, depth + 1)).join(",")}]`;
   const keys = Object.keys(value)
     .filter((key) => value[key] !== undefined)
     .sort();
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key], depth + 1)}`).join(",")}}`;
 }

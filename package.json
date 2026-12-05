@@ -1,6 +1,6 @@
 {
   "name": "aegispay-skill",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "AegisPay 智能体消费护栏 — Autonomous Agent Payment Guard, Out-of-Band HITL Control Plane & MCP Server for Alipay AI Pay PAYATHON 2026",
   "type": "module",
   "main": "src/aegispay.mjs",

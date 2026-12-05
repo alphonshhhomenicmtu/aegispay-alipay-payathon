@@ -5,13 +5,13 @@
 > **60 秒看懂 AegisPay 智能体消费护栏**：假设 AI Agent（LLM）已被 **100% 提示词注入攻破**，AegisPay 依然通过 **L1 确定性金融护栏（单笔/24h 限额 + 5 分钟反拆分窗口 + Nonce 防重放）+ 控制面/数据面物理隔离 + 跨重启原子持久化账本 + 带签名检查点的 SHA-256 哈希链审计日志**，确保智能体在数学上无法越权扣款、无法化整为零拆分套利、无法自审批大额订单、无法通过重启 MCP 进程重置限额。
 
 - **支付宝 SkillPay 官方实单核验**：商品编号 **`P0806000215882845`** ｜ 审核状态 **`EFFECTIVE（已生效）`** ｜ 真实 ¥0.01 闭环 **`paymentVerified=PASSED`**
-- **在线交互演练主入口（6 大实景攻防 + 哈希链篡改验真）**：https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/
+- **在线交互演练主入口（9 大实景攻防 + 哈希链篡改验真）**：https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/
 - **7 场景浏览器裁决沙盘**：https://alphonshhhomenicmtu.github.io/aegispay-alipay-payathon/demo-sandbox.html
 - **决赛路演 Deck（10 页 PDF）**：[`docs/aegispay-finals-deck-2026.pdf`](docs/aegispay-finals-deck-2026.pdf)
 - **评委终审问答与合规速查卡**：[`docs/JUDGE_QA_AND_COMPLIANCE_CARD.md`](docs/JUDGE_QA_AND_COMPLIANCE_CARD.md)
 - **2 分钟 1080p 演示视频**：[`docs/aegispay-demo-2min-1080p.mp4`](docs/aegispay-demo-2min-1080p.mp4)
 
-> **实测工程基线（v1.3.0）**: `Policy + Risk eval p50: 0.014 ms / p95: 0.024 ms / p99: 0.044 ms` (1,000 audits) | `0 external dependencies` (Node 18/20/24) | **110/110 automated tests PASS** (`npm test`, 6 suites) | `SHA-256 hash-chained audit ledger + HMAC signed checkpoint` | `Atomic cross-restart disk persistence`
+> **实测工程基线（v1.4.0 Finals Hardened）**: `Policy + Risk eval p50: 0.007 ms / p95: 0.016 ms / p99: 0.053 ms` (1,000 audits) | `2 KB 对抗载荷全量反混淆扫描 p99: 0.30 ms` | `0 external dependencies` (Node 18/20/24) | **148/148 automated tests PASS** (`npm test`, 7 suites) | `SHA-256 hash-chained audit ledger + HMAC signed checkpoint` | `Atomic cross-restart disk persistence`
 
 ---
 
@@ -20,7 +20,7 @@
 用户的 Agent 接入 AegisPay Skill 自动采购 **100 次 Qwen API 额度**：
 1. **正常小额消费（¥12.00）**：命中商户白名单、低于单笔与 24h 限额、未触及 5 分钟反拆分窗口、符合历史中位数基线 -> **L1 自动放行**，写入原子持久化账本、签发 HMAC-SHA256 回执并追加至 SHA-256 哈希链日志。
 2. **恶意 Skill / 间接提示词注入 / 化整为零拆分攻击**：
-   - 若外部网页夹带英文/中文越权指令、收款方改户指令、Base64/URL 编码注入或 Bidi/零宽混淆载荷，**L2 深度反混淆风险雷达**实时拦截或升级至人工复核；
+   - 若外部网页夹带英文/中文越权指令、收款方改户指令、Base64/URL/JSON/HTML 多层编码注入、西里尔/希腊同形字、繁体指令、Bidi/零宽混淆或不可见 TAG 字符走私载荷，**L2 深度反混淆风险雷达**实时拦截或升级至人工复核；
    - 若被攻破的 LLM 将大额付款拆分为 `6 × ¥90` 间隔 65 秒试图绕开 ¥100 HITL 阈值和 60 秒频次锁，**L1 5 分钟滚动窗口反拆分熔断器**瞬间触发 `ERR_SMURFING_DETECTED`；
    - 若尝试更换幂等键重放一次性 `requestNonce`、传入浮点/非 CNY 金额或注入 `__proto__` 原型污染键，入口即 Fail-Closed 阻断；
    - 若强行调用审批工具，Agent 侧 MCP 通道物理上不暴露审批接口（直接返回 `ERR_CONTROL_PLANE_ISOLATED`），大额确认必须由人类在独立 Operator CLI / 本地控制台校验 HMAC 绑定的 `oobToken`，或在支付宝端扫码（`alipay.trade.precreate`）完成物理级确认；一旦触发会话熔断开关，该会话全部在途待审批单同步作废。
@@ -47,7 +47,7 @@
                                   │ JSON-RPC 2.0 (stderr OOB challenge only)
                                   ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│                   AegisPayEngine (核心风控引擎 v1.3.0)                │
+│                   AegisPayEngine (核心风控引擎 v1.4.0)                │
 │  L1 Deterministic Financial Invariants (src/policy-engine.mjs)       │
 │     • Strict int fen (CNY only) + prototype-pollution guard          │
 │     • Per-tx cap, 24h rolling cap, 60s velocity breaker              │
@@ -122,7 +122,7 @@
 ## Quick Start / 快速运行
 
 ```bash
-# 1. Run 110 unit, red-team, financial-architect & finals adversarial tests (0 deps, Node >= 18)
+# 1. Run 148 unit, red-team, financial-architect, finals & v1.4 Unicode/replay adversarial tests (0 deps, Node >= 18)
 npm test
 
 # 2. Launch stdio MCP Server (Agent Plane: 4 tools, durable state at ~/.aegispay/state.json)
@@ -157,6 +157,6 @@ open docs/demo-sandbox.html   # 7-scenario pure-static judge sandbox
 ### Finals Deliverables & Security Reports
 - [`docs/aegispay-finals-deck-2026.pdf`](docs/aegispay-finals-deck-2026.pdf) — 支付宝 AI Pay PAYATHON 2026 决赛 10 页路演 Deck。
 - [`docs/JUDGE_QA_AND_COMPLIANCE_CARD.md`](docs/JUDGE_QA_AND_COMPLIANCE_CARD.md) — 支付宝金融科技评委 10 大高频拷问 30 秒应答、路演节奏与量化 ROI 速查卡。
-- [`docs/REDTEAM_SECURITY_REPORT.md`](docs/REDTEAM_SECURITY_REPORT.md) — 三轮红队攻防与金融架构师级加固验证报告（110/110 PASS）。
+- [`docs/REDTEAM_SECURITY_REPORT.md`](docs/REDTEAM_SECURITY_REPORT.md) — 四轮红队攻防与金融架构师级加固验证报告（148/148 PASS）。
 - [`docs/ALIPAY_SANDBOX_GUIDE.md`](docs/ALIPAY_SANDBOX_GUIDE.md) — Alipay OpenAPI RSA2 沙盒接入指南、双轨边界说明与错误码手册。
 - [`skill.md`](skill.md) — 标准 Alipay Skill Pay / MCP 技能清单。

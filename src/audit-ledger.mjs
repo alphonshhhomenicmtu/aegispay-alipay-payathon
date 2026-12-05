@@ -190,7 +190,22 @@ export function verifyAuditLedger(entriesOrPath, options = {}) {
     }
 
     const { entryHash, ...unsigned } = entry;
-    const computed = computeAuditEntryHash(unsigned);
+    let computed;
+    try {
+      computed = computeAuditEntryHash(unsigned);
+    } catch {
+      // Non-canonicalizable content (NaN/Infinity/BigInt/cyclic depth) is treated as tampering: fail closed.
+      return {
+        valid: false,
+        count: entries.length,
+        headSeq: expectedSeq - 1,
+        headHash: expectedPrevHash,
+        errorCode: "ERR_LEDGER_HASH_MISMATCH",
+        failedIndex: i,
+        failedSeq: entry.seq,
+        reason: `Non-canonical entry content at seq ${entry.seq}`
+      };
+    }
     const a = Buffer.from(entryHash, "hex");
     const b = Buffer.from(computed, "hex");
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
@@ -389,12 +404,16 @@ export class AuditLedger {
       this.reloadFromDisk();
     }
     const seq = this.headSeq + 1;
+    // Structural chain fields are spread LAST so an event field named seq/prevHash/id/timestamp/entryHash
+    // can never overwrite them and fork or self-corrupt the chain.
+    const { entryHash: _ignoredEntryHash, ...safeFields } =
+      eventFields && typeof eventFields === "object" && !Array.isArray(eventFields) ? eventFields : {};
     const unsigned = {
+      ...safeFields,
       seq,
       id: `aud_${crypto.randomBytes(6).toString("hex")}`,
       timestamp: new Date().toISOString(),
-      prevHash: this.headHash,
-      ...eventFields
+      prevHash: this.headHash
     };
     const entryHash = computeAuditEntryHash(unsigned);
     const entry = { ...unsigned, entryHash };

@@ -1,7 +1,7 @@
 ---
 name: aegispay-skill
 description: Spend-policy guard, split-smurfing & replay-nonce breaker, out-of-band HITL control plane, durable cross-restart ledger, and SHA-256 hash-chained audit MCP server for Alipay AI Pay. Enforces L1 deterministic financial invariants assuming a compromised LLM, physically isolates human approval off the untrusted MCP surface, verifies HMAC-SHA256 receipts, signed ledger checkpoints, and RSA2 Alipay gateway responses.
-version: 1.3.0
+version: 1.4.0
 display_name: AegisPay 智能体消费护栏
 category: agent-payment-security
 tracks:
@@ -28,7 +28,7 @@ AegisPay 智能体消费护栏是一款专为 **支付宝 AI 付（Alipay AI Pay
 
 ```bash
 unzip aegispay-skill.zip -d aegispay-skill && cd aegispay-skill
-npm test                                       # 110/110 offline tests, no network, no keys
+npm test                                       # 148/148 offline tests, no network, no keys
 npm run mcp                                    # Untrusted Agent Plane stdio MCP (4 tools, durable state)
 npm run operator -- list                       # Human Control Plane CLI (OOB approval & ledger verify)
 npm run operator -- verify-ledger              # Verify SHA-256 hash-chained audit log + signed checkpoint

@@ -1,10 +1,17 @@
 import crypto from "node:crypto";
 import { AegisPayError, ErrorCodes } from "./errors.mjs";
-import { canonicalSessionId, canonicalToken, stableStringify } from "./normalize.mjs";
+import {
+  assertPositiveIntConfig,
+  canonicalSessionId,
+  canonicalToken,
+  skeletonToken,
+  stableStringify
+} from "./normalize.mjs";
 
-// Denylist/allowlist tokens: NFKC-folded, invisible chars stripped, trimmed, lowercased.
-// "darkweb-proxy-node\u200b" or fullwidth look-alikes no longer bypass an exact match.
-const normalizeDenylistToken = canonicalToken;
+// Denylist/allowlist tokens: NFKC-folded, invisible chars stripped, combining marks dropped,
+// Cyrillic/Greek look-alikes folded to Latin, trimmed, lowercased.
+// "darkweb-proxy-node\u200b", fullwidth look-alikes, and "g\u0430mbling" (Cyrillic а) no longer bypass an exact match.
+const normalizeDenylistToken = skeletonToken;
 
 /**
  * Deterministic Spend-Cap Circuit Breakers, Idempotent Ledger,
@@ -34,6 +41,7 @@ export class PolicyEngine {
       requireNonce: policy.requireNonce === true,
       nonceTtlMs: policy.nonceTtlMs ?? 15 * 60 * 1000,
       maxRequestSkewMs: policy.maxRequestSkewMs ?? 5 * 60 * 1000,
+      requireTimestamp: policy.requireTimestamp === true,
       merchantAllowlist: new Set((policy.merchantAllowlist ?? []).map(normalizeDenylistToken)),
       merchantDenylist: new Set(
         (policy.merchantDenylist ?? ["unverified-crypto-mixer", "darkweb-proxy-node"]).map(normalizeDenylistToken)
@@ -42,6 +50,13 @@ export class PolicyEngine {
         (policy.categoryDenylist ?? ["gambling", "unlicensed-forex"]).map(normalizeDenylistToken)
       )
     };
+
+    // Fail closed on misconfiguration: a NaN/Infinity/string cap silently disables `amount > cap` checks.
+    for (const field of ["perTxCapCents", "dailyCapCents", "maxTxPerMinute", "smurfingWindowMs", "nonceTtlMs", "maxRequestSkewMs"]) {
+      assertPositiveIntConfig(this.policy[field], `policy.${field}`);
+    }
+    assertPositiveIntConfig(this.policy.smurfingWindowCapCents, "policy.smurfingWindowCapCents", { allowZero: true });
+    assertPositiveIntConfig(this.policy.smurfingMinTxCount, "policy.smurfingMinTxCount");
 
     // Ephemeral CSPRNG secret in sandbox if env var is not set (never hardcoded!)
     this.signingSecret = signingSecret || process.env.AEGISPAY_SIGNING_SECRET || crypto.randomBytes(32).toString("hex");
@@ -127,6 +142,12 @@ export class PolicyEngine {
     const spent24hCents = this.spendHistory.reduce((sum, entry) => sum + entry.amountCents, 0) + reservedCents;
     const txLastMinute =
       this.spendHistory.filter((entry) => entry.timestampMs >= minAgo).length + this.inFlightReservations.length;
+    if (!Number.isSafeInteger(spent24hCents) || spent24hCents < 0) {
+      // A NaN/negative ledger would make every `spent + amount > cap` comparison false: refuse to pay.
+      throw new AegisPayError(ErrorCodes.ERR_STORAGE_CORRUPT, "Spend ledger integrity violated; failing closed", {
+        spent24hCents: String(spent24hCents)
+      });
+    }
 
     return {
       perTxCapCents: this.policy.perTxCapCents,
@@ -158,7 +179,14 @@ export class PolicyEngine {
    * @param {number} [nowMs]
    */
   validateFreshness(intent, nowMs = Date.now()) {
-    if (intent.requestTimestampMs === null || intent.requestTimestampMs === undefined) return;
+    if (intent.requestTimestampMs === null || intent.requestTimestampMs === undefined) {
+      if (this.policy.requireTimestamp) {
+        throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "requestTimestampMs is required by spend policy", {
+          field: "requestTimestampMs"
+        });
+      }
+      return;
+    }
     const skewMs = nowMs - intent.requestTimestampMs;
     if (Math.abs(skewMs) > this.policy.maxRequestSkewMs) {
       throw new AegisPayError(
@@ -218,14 +246,20 @@ export class PolicyEngine {
   }
 
   /**
-   * Burn a one-time nonce until `nowMs + nonceTtlMs`.
+   * Burn a one-time nonce. It must stay burned for as long as the signed request could still pass the
+   * freshness check, i.e. until max(now + nonceTtlMs, requestTimestampMs + maxRequestSkewMs, now + 2 * maxRequestSkewMs).
+   * Otherwise a config with nonceTtlMs < 2 * maxRequestSkewMs (or a future-dated timestamp) reopens a replay window.
    * @param {string | null | undefined} nonce
    * @param {number} [nowMs]
+   * @param {number | null} [requestTimestampMs]
    */
-  commitNonce(nonce, nowMs = Date.now()) {
+  commitNonce(nonce, nowMs = Date.now(), requestTimestampMs = null) {
     if (!nonce) return;
     this.inFlightNonces.delete(nonce);
-    this.usedNonces.set(nonce, nowMs + this.policy.nonceTtlMs);
+    const skew = this.policy.maxRequestSkewMs;
+    const ts = Number.isSafeInteger(requestTimestampMs) ? requestTimestampMs : nowMs;
+    const expiresAtMs = Math.max(nowMs + this.policy.nonceTtlMs, ts + skew + 1, nowMs + 2 * skew + 1);
+    this.usedNonces.set(nonce, expiresAtMs);
   }
 
   /**
@@ -255,6 +289,26 @@ export class PolicyEngine {
       smurfingWindowCapCents: this.policy.smurfingWindowCapCents,
       priorTxCount: committed.length + reserved.length,
       windowSpentCents
+    };
+  }
+
+  /**
+   * Session-wide rolling window across ALL merchants (cross-merchant fan-out / collusion signal for L2).
+   * @param {object} intent
+   * @param {number} [nowMs]
+   * @returns {{ windowMs: number, merchantIds: string[], txCount: number, windowSpentCents: number }}
+   */
+  getSessionWindowStats(intent, nowMs = Date.now()) {
+    const windowStart = nowMs - this.policy.smurfingWindowMs;
+    const sessionToken = canonicalSessionId(intent.sessionId);
+    const rows = [...this.spendHistory, ...this.inFlightReservations].filter(
+      (entry) => entry.timestampMs >= windowStart && canonicalSessionId(entry.sessionId) === sessionToken
+    );
+    return {
+      windowMs: this.policy.smurfingWindowMs,
+      merchantIds: [...new Set(rows.map((entry) => canonicalToken(entry.merchantId)))],
+      txCount: rows.length,
+      windowSpentCents: rows.reduce((sum, entry) => sum + entry.amountCents, 0)
     };
   }
 
@@ -459,7 +513,12 @@ export class PolicyEngine {
     if (typeof signature !== "string" || !/^[0-9a-f]{64}$/i.test(signature)) {
       return { valid: false, reason: "Malformed signature" };
     }
-    const expected = this.computeReceiptMac(unsigned);
+    let expected;
+    try {
+      expected = this.computeReceiptMac(unsigned);
+    } catch {
+      return { valid: false, ledgerMatch: false, reason: "Receipt contains non-canonical values (NaN/Infinity/BigInt)" };
+    }
     const sigBuf = Buffer.from(signature.toLowerCase(), "hex");
     const expBuf = Buffer.from(expected, "hex");
     const valid = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
@@ -509,13 +568,31 @@ export class PolicyEngine {
   importState(data) {
     if (!data || typeof data !== "object") return;
     if (Array.isArray(data.spendHistory)) {
-      this.spendHistory = data.spendHistory.map((entry) => ({
-        timestampMs: Number(entry.timestampMs),
-        amountCents: Number(entry.amountCents),
-        merchantId: String(entry.merchantId),
-        sessionId: canonicalSessionId(entry.sessionId),
-        intentId: String(entry.intentId)
-      }));
+      // Fail closed: a corrupted row (NaN, negative, fractional, or missing amount/timestamp) would
+      // otherwise poison the rolling sums and silently disable every cap. Never drop rows either,
+      // because dropping spend history also widens the remaining budget.
+      this.spendHistory = data.spendHistory.map((entry, index) => {
+        const amountCents = entry && entry.amountCents;
+        const timestampMs = entry && entry.timestampMs;
+        if (
+          !Number.isSafeInteger(amountCents) ||
+          amountCents <= 0 ||
+          !Number.isSafeInteger(timestampMs) ||
+          timestampMs <= 0 ||
+          typeof entry.merchantId !== "string"
+        ) {
+          throw new AegisPayError(ErrorCodes.ERR_STORAGE_CORRUPT, `Durable spend history row ${index} is corrupt; failing closed`, {
+            index
+          });
+        }
+        return {
+          timestampMs,
+          amountCents,
+          merchantId: entry.merchantId,
+          sessionId: canonicalSessionId(entry.sessionId),
+          intentId: String(entry.intentId)
+        };
+      });
     }
     if (Array.isArray(data.idempotencyLedger)) {
       this.idempotencyLedger = new Map(data.idempotencyLedger);

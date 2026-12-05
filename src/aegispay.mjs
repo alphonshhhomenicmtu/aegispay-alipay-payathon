@@ -186,7 +186,8 @@ export class AegisPayEngine {
     }
 
     const rollingWindow = this.policyEngine.getSmurfingWindowStats(normalized, nowMs);
-    const risk = this.riskGuard.evaluate(normalized, { rollingWindow });
+    const sessionWindow = this.policyEngine.getSessionWindowStats(normalized, nowMs);
+    const risk = this.riskGuard.evaluate(normalized, { rollingWindow, sessionWindow });
     const eligible = policyPassed && risk.decision !== "BLOCK";
 
     this.logAudit({
@@ -253,7 +254,8 @@ export class AegisPayEngine {
 
       // 2. L2 Heuristic Risk & Prompt-Injection Guard (Defense-in-Depth)
       const rollingWindow = this.policyEngine.getSmurfingWindowStats(normalized, nowMs);
-      const risk = this.riskGuard.evaluate(normalized, { rollingWindow });
+      const sessionWindow = this.policyEngine.getSessionWindowStats(normalized, nowMs);
+      const risk = this.riskGuard.evaluate(normalized, { rollingWindow, sessionWindow });
       if (risk.decision === "BLOCK" && !serverHitlApproved) {
         const hasInjection = risk.signals.some((s) => s.type === "PROMPT_INJECTION");
         throw new AegisPayError(
@@ -373,7 +375,7 @@ export class AegisPayEngine {
       this.policyEngine.commitSettlement(normalized.idempotencyKey, payloadHash, receipt, nowMs);
       spendReserved = false;
       if (nonceReserved) {
-        this.policyEngine.commitNonce(normalized.requestNonce, nowMs);
+        this.policyEngine.commitNonce(normalized.requestNonce, nowMs, normalized.requestTimestampMs);
         nonceReserved = false;
       }
       const settled = SETTLED_TRADE_STATUSES.has(tradeStatus);

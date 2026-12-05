@@ -1,0 +1,3 @@
+# Verified false positive: historical PEM *template string* (`-----BEGIN PRIVATE KEY-----\n${wrapped}...`) in
+# src/alipay-adapter.mjs at the initial commit. It never contained key material; HEAD splits the marker.
+6083d1f3c683f61242d59a1a0424f87674d698c7:src/alipay-adapter.mjs:private-key:57

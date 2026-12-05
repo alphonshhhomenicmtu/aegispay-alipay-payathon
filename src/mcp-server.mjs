@@ -121,7 +121,7 @@ export const MCP_TOOLS = MCP_AGENT_TOOLS;
 /** Opt-in relay manifest when a host explicitly enables OOB code/token relay. */
 export const MCP_RELAY_TOOLS = [...MCP_AGENT_TOOLS, MCP_CONFIRM_RELAY_TOOL];
 
-export const MCP_SERVER_INFO = Object.freeze({ name: "aegispay-skill-mcp", version: "1.3.0" });
+export const MCP_SERVER_INFO = Object.freeze({ name: "aegispay-skill-mcp", version: "1.4.0" });
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /**
