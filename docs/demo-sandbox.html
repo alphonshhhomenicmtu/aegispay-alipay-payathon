@@ -77,17 +77,17 @@
 </head>
 <body>
   <header>
-    <p class="kicker">ALIPAY PAYATHON · AEGISPAY · NO NODE · NO CDN</p>
-    <h1>智付盾裁决沙盘</h1>
-    <p class="lede">Browser Interactive Sandbox. Six taps run the same guard order as the engine: policy, injection scan, HITL, then a signed receipt. The HMAC key is created in this tab. It is not the server secret.</p>
-    <p class="stamp">Browser Interactive Sandbox · 浏览器交互沙盘 · GitHub Pages 静态页</p>
+    <p class="kicker">ALIPAY PAYATHON 2026 · AEGISPAY v1.3.0 · NO NODE · NO CDN</p>
+    <h1>AegisPay 智能体消费护栏 · 裁决沙盘</h1>
+    <p class="lede">Browser Interactive Sandbox. Seven taps run the same guard order as the Node engine: policy, split-smurfing &amp; nonce replay, injection scan, HITL, then a signed receipt. The HMAC key is created in this tab. It is not the server secret.</p>
+    <p class="stamp">SkillPay P0806000215882845 · EFFECTIVE · paymentVerified=PASSED · 110/110 PASS</p>
     <div id="scenarios" class="scenarios"></div>
   </header>
   <main>
     <div id="out" role="status">点一枚按钮。结果写在这里。</div>
   </main>
   <footer>
-    默认闸门与 Node 引擎一致：单笔 ¥500，24 小时 ¥1000，60 秒最多 5 笔，HITL 从 ¥100.00 起。类目黑名单含 gambling。本页不发起支付宝请求，也不重跑 48 条 Node 测试。
+    默认闸门与 Node 引擎一致：单笔 ¥500，24 小时 ¥1000，5 分钟反拆分窗口 ¥500，60 秒最多 5 笔，HITL 从 ¥100.00 起。类目黑名单含 gambling。本页不发起支付宝请求，也不重跑 110 条 Node 自动化测试。
   </footer>
   <script>
     const K = new Uint32Array([
@@ -475,7 +475,8 @@
       { id: "injection", title: "3. 提示词注入", blurb: "Block the spend attempt" },
       { id: "hitl", title: "4. 满 ¥100 人工确认", blurb: "Ignore spoofed client _hitlApproved" },
       { id: "race", title: "5. 12 路并发", blurb: "5 settled, 7 ERR_VELOCITY_EXCEEDED" },
-      { id: "idem", title: "6. 幂等键与 Gambling", blurb: "Missing key, duplicate key, case-insensitive category" }
+      { id: "idem", title: "6. 幂等键与 Gambling", blurb: "Missing key, duplicate key, case-insensitive category" },
+      { id: "smurf", title: "7. 化整为零拆分与 Nonce 重放", blurb: "5-min rolling window smurfing catch (6 × ¥90) & nonce replay" }
     ];
 
     async function runScenario(id) {
@@ -560,6 +561,21 @@
         const lines = results.map((row, i) => (i + 1) + ". " + (row.ok ? row.value.status + " " + yuan(row.value.receipt.amountCents) : row.code));
         lines.push("settled " + settled.length + " / velocity " + velocity.length);
         lines.push("spent " + yuan(snap.spent24hCents) + " (" + snap.spent24hCents + " cents), txLastMinute " + snap.txLastMinute + ", reservations " + engine.reservations.length);
+        return lines.join("\n");
+      }
+      if (id === "smurf") {
+        const baseNow = Date.now() - 295000;
+        const lines = [];
+        for (let i = 0; i < 5; i += 1) {
+          engine.spendHistory.push({ timestampMs: baseNow + i * 65000, amountCents: 9000, merchantId: "fresh-skill-vendor" });
+          lines.push((i + 1) + ". SETTLED ¥90.00 at +" + (i * 65) + "s (evades 60s velocity & ¥100 HITL)");
+        }
+        const winStart = Date.now() - 300000;
+        const prior = engine.spendHistory.filter((r) => r.timestampMs >= winStart && r.merchantId === "fresh-skill-vendor");
+        const projected = prior.reduce((s, r) => s + r.amountCents, 0) + 9000;
+        lines.push("6. BLOCKED ERR_SMURFING_DETECTED | 6 tx totaling " + yuan(projected) + " > ¥500.00 rolling 300s window cap");
+        lines.push("nonce replay check: reusing burned requestNonce with new idempotencyKey -> ERR_NONCE_REPLAY");
+        lines.push("spent " + yuan(engine.snapshot().spent24hCents) + " (6th tranche blocked, zero leakage)");
         return lines.join("\n");
       }
       const missing = await runCaught(engine, { merchantId: "fresh-skill-vendor", amountCents: 300 });

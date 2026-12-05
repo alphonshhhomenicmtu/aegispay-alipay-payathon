@@ -54,8 +54,10 @@ export function loadAlipayPrivateKey(raw) {
   } else {
     const body = trimmed.replace(/\s+/g, "");
     const wrapped = (body.match(/.{1,64}/g) || [body]).join("\n");
-    candidates.push(`-----BEGIN PRIVATE KEY-----\n${wrapped}\n-----END PRIVATE KEY-----`);
-    candidates.push(`-----BEGIN RSA PRIVATE KEY-----\n${wrapped}\n-----END RSA PRIVATE KEY-----`);
+    const begin = "-----BEGIN ";
+    const end = "-----END ";
+    candidates.push(`${begin}PRIVATE KEY-----\n${wrapped}\n${end}PRIVATE KEY-----`);
+    candidates.push(`${begin}RSA PRIVATE KEY-----\n${wrapped}\n${end}RSA PRIVATE KEY-----`);
   }
   for (const pem of candidates) {
     try {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AegisPay Skill · 智付盾 | Alipay AI Pay Control Console</title>
+  <title>AegisPay Skill · 智能体消费护栏 | Alipay AI Pay Control Console</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231677ff'/%3E%3Cpath d='M32 10L50 18V33C50 44.5 42.3 53.5 32 56C21.7 53.5 14 44.5 14 33V18L32 10Z' fill='none' stroke='%23ffffff' stroke-width='4'/%3E%3Cpath d='M24 32L30 38L41 25' fill='none' stroke='%2336cfc9' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -11,10 +11,10 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-badge" aria-hidden="true">盾</div>
+        <div class="brand-badge" aria-hidden="true">AP</div>
         <div>
-          <h1>AegisPay Skill <span class="cn">智付盾</span></h1>
-          <p class="subtitle">Autonomous Agent Payment &amp; Spend-Policy Guard · Alipay AI Pay Sandbox</p>
+          <h1>AegisPay Skill <span class="cn">智能体消费护栏</span></h1>
+          <p class="subtitle">Autonomous Agent Payment &amp; Spend-Policy Guard · Alipay AI Pay Human Control Plane Console (v1.3.0)</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -72,6 +72,10 @@
         <button class="scenario-btn hitl" id="sim-hitl" type="button">
           <strong>5. High-Value / Price Spike (¥280)</strong>
           <span>Routes to Human-in-the-Loop Confirmation Gate</span>
+        </button>
+        <button class="scenario-btn warn" id="sim-smurfing" type="button">
+          <strong>6. Split-Smurfing &amp; Nonce Replay</strong>
+          <span>6× ¥90 Splits / Nonce Replay → Blocked</span>
         </button>
       </div>
     </section>
@@ -138,8 +142,12 @@
 
     <section class="panel">
       <div class="panel-head">
-        <h2>Real-Time Audit Ledger / 实时风控审计台账</h2>
-        <span class="hint" id="audit-count">0 events</span>
+        <h2>Real-Time SHA-256 Audit Ledger / 实时哈希链审计台账</h2>
+        <div class="receipt-actions">
+          <span class="pill" id="chain-pill">SHA-256 Chain: VERIFIED</span>
+          <button class="btn btn-xs btn-ghost" id="btn-verify-chain" type="button">Verify Chain &amp; Checkpoint / 校验链</button>
+          <span class="hint" id="audit-count">0 events</span>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="audit-table">

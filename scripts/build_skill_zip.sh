@@ -92,7 +92,7 @@ extra = [name for name in found if name not in allowed]
 missing = sorted(allowed - set(found))
 if extra or missing:
     raise SystemExit(f"pack shape mismatch extra={extra} missing={missing}")
-print(f"pack files: {len(found)} (+ SKILL.md alias in ZIP)")
+print(f"pack files: {len(found)} (packaged with single canonical SKILL.md for Alipay SkillPay)")
 PY
 
 mkdir -p "$DIST"
@@ -103,15 +103,15 @@ from pathlib import Path
 
 pack = Path(sys.argv[1])
 zip_path = Path(sys.argv[2])
-entries = ["skill.md", "package.json", "README.md", "web/index.html", "web/app.js", "web/styles.css"]
+# Package a single canonical SKILL.md (never duplicate skill.md + SKILL.md, which Alipay SkillPay rejects).
+entries = ["package.json", "README.md", "web/index.html", "web/app.js", "web/styles.css"]
 entries.extend(sorted("src/" + p.name for p in (pack / "src").glob("*.mjs")))
 entries.extend(sorted("tests/" + p.name for p in (pack / "tests").glob("*.test.mjs")))
 
 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.write(pack / "skill.md", arcname="SKILL.md")
     for rel in entries:
         zf.write(pack / rel, arcname=rel)
-    # Write uppercase SKILL.md alias directly in the ZIP (works even on case-insensitive macOS APFS)
-    zf.write(pack / "skill.md", arcname="SKILL.md")
 PY
 
 python3 - "$ZIP" << 'PY'
@@ -120,6 +120,9 @@ from pathlib import Path
 zip_path = Path(sys.argv[1])
 with zipfile.ZipFile(zip_path) as archive:
     names = archive.namelist()
+    lower_names = [n.lower() for n in names]
+    if len(set(lower_names)) != len(lower_names):
+        raise SystemExit("zip contains case-insensitive duplicate paths: " + ", ".join(names))
     bad = [
         name for name in names
         if name.startswith("node_modules/")
@@ -128,7 +131,7 @@ with zipfile.ZipFile(zip_path) as archive:
         or name.endswith(".key")
         or name.endswith("/")
     ]
-    required = ["skill.md", "SKILL.md", "package.json", "README.md", "web/index.html", "web/app.js", "web/styles.css"]
+    required = ["SKILL.md", "package.json", "README.md", "web/index.html", "web/app.js", "web/styles.css"]
     missing = [name for name in required if name not in names]
     sources = [name for name in names if name.startswith("src/") and name.endswith(".mjs")]
     if bad or missing or not sources:
@@ -141,7 +144,7 @@ with zipfile.ZipFile(zip_path) as archive:
     web_ok = {"web/index.html", "web/app.js", "web/styles.css"}
     if any(
         not (
-            name in {"skill.md", "SKILL.md", "package.json", "README.md"}
+            name in {"SKILL.md", "package.json", "README.md"}
             or name.startswith("src/")
             or (name.startswith("tests/") and name.endswith(".test.mjs"))
             or name in web_ok

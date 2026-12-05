@@ -22,10 +22,18 @@ export class PolicyEngine {
    * @param {string} [signingSecret] Optional override for tests; defaults to env or ephemeral key
    */
   constructor(policy = {}, signingSecret) {
+    const perTxCapCents = policy.perTxCapCents ?? 50000;
     this.policy = {
-      perTxCapCents: policy.perTxCapCents ?? 50000,
+      perTxCapCents,
       dailyCapCents: policy.dailyCapCents ?? 100000,
       maxTxPerMinute: policy.maxTxPerMinute ?? 5,
+      smurfingWindowMs: policy.smurfingWindowMs ?? 5 * 60 * 1000,
+      smurfingWindowCapCents: policy.smurfingWindowCapCents ?? perTxCapCents,
+      smurfingMinTxCount: policy.smurfingMinTxCount ?? 2,
+      smurfingScope: policy.smurfingScope === "session" ? "session" : "merchant",
+      requireNonce: policy.requireNonce === true,
+      nonceTtlMs: policy.nonceTtlMs ?? 15 * 60 * 1000,
+      maxRequestSkewMs: policy.maxRequestSkewMs ?? 5 * 60 * 1000,
       merchantAllowlist: new Set((policy.merchantAllowlist ?? []).map(normalizeDenylistToken)),
       merchantDenylist: new Set(
         (policy.merchantDenylist ?? ["unverified-crypto-mixer", "darkweb-proxy-node"]).map(normalizeDenylistToken)
@@ -40,14 +48,18 @@ export class PolicyEngine {
 
     /** @type {Set<string>} */
     this.inFlightKeys = new Set();
+    /** @type {Set<string>} */
+    this.inFlightNonces = new Set();
+    /** @type {Map<string, number>} nonce -> expiresAtMs */
+    this.usedNonces = new Map();
     /** @type {Map<string, { payloadHash: string, receipt: object }>} */
     this.idempotencyLedger = new Map();
-    /** @type {Array<{ timestampMs: number, amountCents: number, merchantId: string, intentId: string }>} */
+    /** @type {Array<{ timestampMs: number, amountCents: number, merchantId: string, sessionId: string, intentId: string }>} */
     this.spendHistory = [];
     /**
      * Spend held synchronously before the adapter await.
-     * Counted by caps and velocity until commit or release.
-     * @type {Array<{ idempotencyKey: string, timestampMs: number, amountCents: number, merchantId: string }>}
+     * Counted by caps, velocity, and rolling-window smurfing checks until commit or release.
+     * @type {Array<{ idempotencyKey: string, timestampMs: number, amountCents: number, merchantId: string, sessionId: string }>}
      */
     this.inFlightReservations = [];
     /** @type {Map<string, { revokedAt: string, reason: string }>} */
@@ -129,13 +141,137 @@ export class PolicyEngine {
   }
 
   /**
-   * Enforce deterministic spend-cap, allowlist/denylist, and velocity circuit breakers.
+   * Prune expired one-time request nonces.
+   * @param {number} [nowMs]
+   */
+  pruneExpiredNonces(nowMs = Date.now()) {
+    for (const [nonce, expiresAtMs] of this.usedNonces.entries()) {
+      if (expiresAtMs <= nowMs) {
+        this.usedNonces.delete(nonce);
+      }
+    }
+  }
+
+  /**
+   * Enforce request timestamp freshness window when `requestTimestampMs` is provided.
    * @param {object} intent
    * @param {number} [nowMs]
-   * @param {{ reserve?: boolean }} [options] When reserve is set, hold the amount before any await.
+   */
+  validateFreshness(intent, nowMs = Date.now()) {
+    if (intent.requestTimestampMs === null || intent.requestTimestampMs === undefined) return;
+    const skewMs = nowMs - intent.requestTimestampMs;
+    if (Math.abs(skewMs) > this.policy.maxRequestSkewMs) {
+      throw new AegisPayError(
+        ErrorCodes.ERR_REQUEST_EXPIRED,
+        skewMs > 0
+          ? `Payment request timestamp is stale (${skewMs}ms old > ${this.policy.maxRequestSkewMs}ms allowed)`
+          : `Payment request timestamp is too far in the future (${Math.abs(skewMs)}ms ahead > ${this.policy.maxRequestSkewMs}ms allowed)`,
+        {
+          requestTimestampMs: intent.requestTimestampMs,
+          serverNowMs: nowMs,
+          maxRequestSkewMs: this.policy.maxRequestSkewMs
+        }
+      );
+    }
+  }
+
+  /**
+   * Check whether a request nonce is unused (used in both dry-run quote and live authorization).
+   * @param {string | null | undefined} nonce
+   * @param {number} [nowMs]
+   */
+  assertNonceUnused(nonce, nowMs = Date.now()) {
+    this.pruneExpiredNonces(nowMs);
+    if (!nonce) {
+      if (this.policy.requireNonce) {
+        throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "requestNonce is required by spend policy", {
+          field: "requestNonce"
+        });
+      }
+      return;
+    }
+    if (this.inFlightNonces.has(nonce) || this.usedNonces.has(nonce)) {
+      throw new AegisPayError(
+        ErrorCodes.ERR_NONCE_REPLAY,
+        `Request nonce '${nonce}' has already been used; replay blocked`,
+        { requestNonce: nonce }
+      );
+    }
+  }
+
+  /**
+   * Reserve a request nonce synchronously before awaiting the gateway.
+   * @param {string | null | undefined} nonce
+   * @param {number} [nowMs]
+   */
+  acquireNonceLock(nonce, nowMs = Date.now()) {
+    this.assertNonceUnused(nonce, nowMs);
+    if (nonce) this.inFlightNonces.add(nonce);
+  }
+
+  /**
+   * Release in-flight nonce reservation after settlement or failure.
+   * @param {string | null | undefined} nonce
+   */
+  releaseNonceLock(nonce) {
+    if (nonce) this.inFlightNonces.delete(nonce);
+  }
+
+  /**
+   * Burn a one-time nonce until `nowMs + nonceTtlMs`.
+   * @param {string | null | undefined} nonce
+   * @param {number} [nowMs]
+   */
+  commitNonce(nonce, nowMs = Date.now()) {
+    if (!nonce) return;
+    this.inFlightNonces.delete(nonce);
+    this.usedNonces.set(nonce, nowMs + this.policy.nonceTtlMs);
+  }
+
+  /**
+   * Compute rolling split-smurfing statistics for the intent's merchant or session scope.
+   * @param {object} intent
+   * @param {number} [nowMs]
+   */
+  getSmurfingWindowStats(intent, nowMs = Date.now()) {
+    const windowStart = nowMs - this.policy.smurfingWindowMs;
+    const merchantToken = normalizeDenylistToken(intent.merchantId);
+    const sessionToken = canonicalSessionId(intent.sessionId);
+    const matchesScope = (entry) =>
+      entry.timestampMs >= windowStart &&
+      (this.policy.smurfingScope === "session"
+        ? canonicalSessionId(entry.sessionId) === sessionToken
+        : normalizeDenylistToken(entry.merchantId) === merchantToken);
+
+    const committed = this.spendHistory.filter(matchesScope);
+    const reserved = this.inFlightReservations.filter(matchesScope);
+    const windowSpentCents =
+      committed.reduce((sum, entry) => sum + entry.amountCents, 0) +
+      reserved.reduce((sum, entry) => sum + entry.amountCents, 0);
+
+    return {
+      scope: this.policy.smurfingScope,
+      windowMs: this.policy.smurfingWindowMs,
+      smurfingWindowCapCents: this.policy.smurfingWindowCapCents,
+      priorTxCount: committed.length + reserved.length,
+      windowSpentCents
+    };
+  }
+
+  /**
+   * Enforce deterministic spend-cap, allowlist/denylist, velocity, nonce/freshness, and split-smurfing circuit breakers.
+   * @param {object} intent
+   * @param {number} [nowMs]
+   * @param {{ reserve?: boolean, skipNonceCheck?: boolean }} [options] When reserve is set, hold the amount before any await.
    */
   enforcePolicy(intent, nowMs = Date.now(), options = {}) {
     this.assertSessionActive(intent.sessionId);
+    if (!options.skipFreshnessCheck) {
+      this.validateFreshness(intent, nowMs);
+    }
+    if (!options.skipNonceCheck) {
+      this.assertNonceUnused(intent.requestNonce, nowMs);
+    }
 
     if (!Number.isInteger(intent.amountCents) || intent.amountCents <= 0) {
       throw new AegisPayError(ErrorCodes.ERR_VALIDATION, "amountCents must be a positive integer");
@@ -198,12 +334,34 @@ export class PolicyEngine {
       );
     }
 
+    const smurf = this.getSmurfingWindowStats(intent, nowMs);
+    const projectedWindowCents = smurf.windowSpentCents + intent.amountCents;
+    if (
+      this.policy.smurfingWindowCapCents > 0 &&
+      smurf.priorTxCount + 1 >= this.policy.smurfingMinTxCount &&
+      projectedWindowCents > this.policy.smurfingWindowCapCents
+    ) {
+      throw new AegisPayError(
+        ErrorCodes.ERR_SMURFING_DETECTED,
+        `Split-transaction smurfing blocked (${smurf.priorTxCount + 1} tx totaling ${projectedWindowCents}c > ${this.policy.smurfingWindowCapCents}c cap in rolling ${Math.round(this.policy.smurfingWindowMs / 1000)}s ${smurf.scope} window)`,
+        {
+          scope: smurf.scope,
+          windowMs: smurf.windowMs,
+          priorTxCount: smurf.priorTxCount,
+          windowSpentCents: smurf.windowSpentCents,
+          projectedWindowCents,
+          smurfingWindowCapCents: this.policy.smurfingWindowCapCents
+        }
+      );
+    }
+
     if (options.reserve) {
       this.inFlightReservations.push({
         idempotencyKey: intent.idempotencyKey,
         timestampMs: nowMs,
         amountCents: intent.amountCents,
-        merchantId: intent.merchantId
+        merchantId: intent.merchantId,
+        sessionId: canonicalSessionId(intent.sessionId)
       });
     }
 
@@ -323,8 +481,54 @@ export class PolicyEngine {
       timestampMs: nowMs,
       amountCents: receipt.amountCents,
       merchantId: receipt.merchantId,
+      sessionId: canonicalSessionId(receipt.sessionId),
       intentId: receipt.intentId
     });
     this.idempotencyLedger.set(idempotencyKey, { payloadHash, receipt });
+  }
+
+  /**
+   * Export durable state (rolling 24h spend history, idempotency ledger, revoked sessions, active nonces).
+   */
+  exportState(nowMs = Date.now()) {
+    const dayAgo = nowMs - 24 * 60 * 60 * 1000;
+    this.spendHistory = this.spendHistory.filter((entry) => entry.timestampMs >= dayAgo);
+    this.pruneExpiredNonces(nowMs);
+    return {
+      spendHistory: this.spendHistory.map((entry) => ({ ...entry })),
+      idempotencyLedger: Array.from(this.idempotencyLedger.entries()),
+      revokedSessions: Array.from(this.revokedSessions.entries()),
+      usedNonces: Array.from(this.usedNonces.entries())
+    };
+  }
+
+  /**
+   * Restore persisted state cleanly on startup or cross-process sync.
+   * @param {object} data
+   */
+  importState(data) {
+    if (!data || typeof data !== "object") return;
+    if (Array.isArray(data.spendHistory)) {
+      this.spendHistory = data.spendHistory.map((entry) => ({
+        timestampMs: Number(entry.timestampMs),
+        amountCents: Number(entry.amountCents),
+        merchantId: String(entry.merchantId),
+        sessionId: canonicalSessionId(entry.sessionId),
+        intentId: String(entry.intentId)
+      }));
+    }
+    if (Array.isArray(data.idempotencyLedger)) {
+      this.idempotencyLedger = new Map(data.idempotencyLedger);
+    }
+    if (Array.isArray(data.revokedSessions)) {
+      this.revokedSessions = new Map(data.revokedSessions);
+    }
+    if (Array.isArray(data.usedNonces)) {
+      this.usedNonces = new Map(
+        data.usedNonces.filter(
+          (pair) => Array.isArray(pair) && typeof pair[0] === "string" && Number.isFinite(Number(pair[1]))
+        )
+      );
+    }
   }
 }

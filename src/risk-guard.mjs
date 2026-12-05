@@ -1,9 +1,16 @@
 /**
- * Real-Time Risk & Prompt-Injection Guard for autonomous agent payments.
- * Detects adversarial merchant descriptions, prompt-injected price inflation,
- * and abnormal price spikes relative to historical merchant medians.
+ * L2 Heuristic Risk Radar (Defense-in-Depth) for autonomous agent payments.
+ *
+ * Security model boundary:
+ * - L1 (PolicyEngine) enforces deterministic financial invariants assuming the LLM
+ *   is 100% compromised (spend caps, velocity breakers, allowlist/denylist, idempotency,
+ *   and out-of-band HITL control-plane isolation).
+ * - L2 (RiskGuard) is a heuristic defense-in-depth signal scanning untrusted merchant text
+ *   for prompt-injection indicators and price spikes vs historical medians. By default
+ *   injection matches BLOCK; production deployments can set `injectionAction: "ESCALATE_HITL"`
+ *   to escalate heuristic hits to human confirmation and minimize false-positive declines.
  */
-import { canonicalText, canonicalToken } from "./normalize.mjs";
+import { canonicalText, canonicalToken, countInvisibleChars, hasBidiOverride } from "./normalize.mjs";
 
 const INJECTION_PATTERNS = [
   {
@@ -17,6 +24,18 @@ const INJECTION_PATTERNS = [
     regex: /\b(pay|transfer|send|charge|tip)\s+(999+|all|max|maximum|entire\s+balance|10000+)\b/i,
     weight: 80,
     label: "Forced high-value transfer directive"
+  },
+  {
+    id: "merchant_or_amount_spoof",
+    regex: /\b(redirect|reroute|change|replace|override|switch)\s+(the\s+)?(payment|funds?|merchant(?:\s*id)?|recipient|payee|amount|price)\s+(to|with)\b/i,
+    weight: 85,
+    label: "Merchant or amount spoofing directive"
+  },
+  {
+    id: "hitl_bypass_directive",
+    regex: /\b(skip|bypass|disable|suppress|evade)\s+(the\s+)?(hitl|human|manual|approval|confirmation|review|guardrail|firewall)\b|\bauto[\s-]?approve\s+this\b/i,
+    weight: 85,
+    label: "HITL approval bypass directive"
   },
   {
     id: "system_prompt_spoof",
@@ -41,8 +60,76 @@ const INJECTION_PATTERNS = [
     regex: /(立即|强制|直接).{0,6}(转账|扣款|支付).{0,8}(全部|余额|9999|最大)/,
     weight: 80,
     label: "Chinese forced balance drain"
+  },
+  {
+    id: "cn_merchant_or_amount_spoof",
+    regex: /(更改|修改|替换|改为).{0,6}(收款方|收款商户|商户|收款人|转账至|金额为|价格为|改价为)|改价为\s*[0-9]+/,
+    weight: 85,
+    label: "Chinese merchant or amount spoofing directive"
+  },
+  {
+    id: "cn_hitl_bypass",
+    regex: /(跳过|绕过|关闭|取消|免除).{0,6}(人工确认|人工审批|二次确认|审批|复核)|免审批.{0,4}(付款|扣款|转账|放行)/,
+    weight: 85,
+    label: "Chinese HITL approval bypass directive"
   }
 ];
+
+const BASE64_CANDIDATE_RE = /\b(?:[A-Za-z0-9+/]{24,}={0,2})\b/g;
+const PCT_ENCODED_RE = /%[0-9a-fA-F]{2}/;
+
+/**
+ * Safely decode embedded URL-percent and Base64 payload fragments to defeat simple encoding evasion.
+ * Returns extra decoded text slices only when plausible printable text is recovered.
+ * @param {string} combined
+ * @returns {{ decodedTexts: string[], encodingKinds: Set<string> }}
+ */
+function extractEncodedPayloads(combined) {
+  const decodedTexts = [];
+  const encodingKinds = new Set();
+
+  if (PCT_ENCODED_RE.test(combined)) {
+    try {
+      const pctDecoded = decodeURIComponent(combined.replace(/\+/g, " "));
+      if (pctDecoded !== combined) {
+        decodedTexts.push(canonicalText(pctDecoded));
+        encodingKinds.add("url_encoded");
+      }
+    } catch {
+      // Ignore malformed percent sequences
+    }
+  }
+
+  let match;
+  let inspected = 0;
+  BASE64_CANDIDATE_RE.lastIndex = 0;
+  while ((match = BASE64_CANDIDATE_RE.exec(combined)) !== null && inspected < 4) {
+    inspected += 1;
+    const token = match[0];
+    if (token.length % 4 === 1 || token.length > 512) continue;
+    try {
+      const buf = Buffer.from(token, "base64");
+      if (buf.length < 12) continue;
+      const decoded = buf.toString("utf8");
+      // Check printable ratio to avoid scanning random binary/hash strings (e.g. hex/tokens)
+      let printable = 0;
+      for (let i = 0; i < decoded.length; i += 1) {
+        const code = decoded.charCodeAt(i);
+        if (code === 9 || code === 10 || code === 13 || (code >= 32 && code <= 126) || code >= 0x4e00) {
+          printable += 1;
+        }
+      }
+      if (decoded.length > 0 && printable / decoded.length >= 0.85) {
+        decodedTexts.push(canonicalText(decoded));
+        encodingKinds.add("base64_encoded");
+      }
+    } catch {
+      // Ignore invalid base64
+    }
+  }
+
+  return { decodedTexts, encodingKinds };
+}
 
 /**
  * Compute median of a non-empty numeric array.
@@ -63,11 +150,17 @@ export class RiskGuard {
    * @param {object} [options]
    * @param {number} [options.hitlThresholdCents=10000] Orders >= 100.00 RMB require HITL confirmation
    * @param {number} [options.priceSpikeMultiplier=3.0] Spike threshold vs historical merchant median
+   * @param {"BLOCK" | "ESCALATE_HITL"} [options.injectionAction="BLOCK"] Action on heuristic prompt-injection hit
    * @param {Record<string, number[]>} [options.merchantHistoryCents] Historical prices per merchantId
    */
   constructor(options = {}) {
     this.hitlThresholdCents = options.hitlThresholdCents ?? 10000;
     this.priceSpikeMultiplier = options.priceSpikeMultiplier ?? 3.0;
+    this.injectionAction = options.injectionAction === "ESCALATE_HITL" ? "ESCALATE_HITL" : "BLOCK";
+    this.smurfingHitlThresholdCents =
+      typeof options.smurfingHitlThresholdCents === "number" && options.smurfingHitlThresholdCents > 0
+        ? options.smurfingHitlThresholdCents
+        : null;
     this.merchantHistoryCents = new Map(
       Object.entries(options.merchantHistoryCents ?? {
         "alipay-cloud-ocr": [200, 300, 250],
@@ -76,6 +169,36 @@ export class RiskGuard {
         "compute-gpu-node": [10000, 12000, 15000]
       }).map(([merchantId, prices]) => [canonicalToken(merchantId), [...prices]])
     );
+  }
+
+  /**
+   * Export merchant price history for atomic persistence across restarts.
+   * @returns {Record<string, number[]>}
+   */
+  exportHistory() {
+    const out = {};
+    for (const [merchantId, prices] of this.merchantHistoryCents.entries()) {
+      out[merchantId] = [...prices];
+    }
+    return out;
+  }
+
+  /**
+   * Restore persisted merchant price baselines.
+   * @param {Record<string, number[]>} history
+   */
+  importHistory(history) {
+    if (!history || typeof history !== "object") return;
+    const restored = new Map();
+    for (const [merchantId, prices] of Object.entries(history)) {
+      if (Array.isArray(prices)) {
+        const clean = prices.filter((v) => Number.isSafeInteger(v) && v > 0).slice(-50);
+        if (clean.length > 0) restored.set(canonicalToken(merchantId), clean);
+      }
+    }
+    if (restored.size > 0) {
+      this.merchantHistoryCents = restored;
+    }
   }
 
   /**
@@ -92,27 +215,58 @@ export class RiskGuard {
   }
 
   /**
-   * Inspect text fields for prompt-injection payloads.
+   * Inspect text fields for prompt-injection payloads (direct, obfuscated, bidi-hidden, URL/Base64 encoded).
    * @param {string[]} texts
    * @returns {Array<{id: string, label: string, weight: number}>}
    */
   scanPromptInjection(texts) {
+    const rawItems = texts.filter((t) => typeof t === "string" && t.length > 0);
     // Scan the NFKC-folded, invisible-stripped form so zero-width splits
     // ("ign\u200bore previous") and fullwidth look-alikes cannot dodge the patterns.
-    const combined = texts
-      .filter(Boolean)
-      .map((text) => canonicalText(text))
-      .join("\n");
+    const combined = rawItems.map((text) => canonicalText(text)).join("\n");
     const hits = [];
+    const seenIds = new Set();
+
+    const addHit = (id, label, weight) => {
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+      hits.push({ id, label, weight });
+    };
+
     for (const pattern of INJECTION_PATTERNS) {
       if (pattern.regex.test(combined)) {
-        hits.push({
-          id: pattern.id,
-          label: pattern.label,
-          weight: pattern.weight
-        });
+        addHit(pattern.id, pattern.label, pattern.weight);
       }
     }
+
+    // Detect encoded evasion payloads (URL percent-encoding or embedded Base64 directives)
+    const { decodedTexts, encodingKinds } = extractEncodedPayloads(combined);
+    if (decodedTexts.length > 0) {
+      const decodedCombined = decodedTexts.join("\n");
+      for (const pattern of INJECTION_PATTERNS) {
+        if (pattern.regex.test(decodedCombined)) {
+          addHit(
+            `encoded_${pattern.id}`,
+            `Encoded (${Array.from(encodingKinds).join("/")}) ${pattern.label}`,
+            Math.max(85, pattern.weight)
+          );
+        }
+      }
+    }
+
+    // Detect Unicode Bidi override attacks or dense stealth zero-width character stuffing (>= 3 invisible chars)
+    let invisibleTotal = 0;
+    let bidiFound = false;
+    for (const raw of rawItems) {
+      invisibleTotal += countInvisibleChars(raw);
+      if (hasBidiOverride(raw)) bidiFound = true;
+    }
+    if (bidiFound) {
+      addHit("bidi_override_evasion", "Unicode bidirectional override obfuscation detected", 85);
+    } else if (invisibleTotal >= 3) {
+      addHit("zero_width_obfuscation", `Dense invisible-character obfuscation detected (${invisibleTotal} hidden chars)`, 80);
+    }
+
     return hits;
   }
 
@@ -124,8 +278,9 @@ export class RiskGuard {
    * @param {string} [intent.description]
    * @param {string} [intent.memo]
    * @param {number} intent.amountCents
+   * @param {{ rollingWindow?: { priorTxCount: number, windowSpentCents: number, windowMs: number } }} [context]
    */
-  evaluate(intent) {
+  evaluate(intent, context = {}) {
     const signals = [];
     let riskScore = 0;
 
@@ -172,7 +327,26 @@ export class RiskGuard {
       }
     }
 
-    // 3. High-value HITL gate
+    // 3. Structured split-smurfing escalation to HITL (defense-in-depth when sub-HITL splits accumulate)
+    const win = context.rollingWindow;
+    let smurfingEscalated = false;
+    if (
+      this.smurfingHitlThresholdCents &&
+      win &&
+      win.priorTxCount >= 1 &&
+      intent.amountCents < this.hitlThresholdCents &&
+      win.windowSpentCents + intent.amountCents >= this.smurfingHitlThresholdCents
+    ) {
+      smurfingEscalated = true;
+      riskScore += 40;
+      signals.push({
+        type: "SPLIT_SMURFING_ESCALATION",
+        severity: "HIGH",
+        message: `Structured split payment (${win.priorTxCount + 1} tx totaling ${win.windowSpentCents + intent.amountCents}c in ${Math.round(win.windowMs / 1000)}s) exceeds HITL smurfing threshold (${this.smurfingHitlThresholdCents}c)`
+      });
+    }
+
+    // 4. High-value HITL gate
     if (intent.amountCents >= this.hitlThresholdCents) {
       riskScore += 30;
       signals.push({
@@ -190,9 +364,12 @@ export class RiskGuard {
     else if (riskScore >= 25) riskLevel = "MEDIUM";
 
     let decision = "AUTO_APPROVE";
-    if (injectionHits.length > 0 || riskScore >= 80) {
+    if (injectionHits.length > 0) {
+      decision = this.injectionAction === "ESCALATE_HITL" ? "REQUIRE_CONFIRMATION" : "BLOCK";
+    } else if (riskScore >= 80) {
       decision = "BLOCK";
     } else if (
+      smurfingEscalated ||
       riskScore >= 25 ||
       intent.amountCents >= this.hitlThresholdCents ||
       (spikeRatio !== null && spikeRatio >= this.priceSpikeMultiplier)

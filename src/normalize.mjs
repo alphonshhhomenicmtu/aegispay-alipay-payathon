@@ -12,9 +12,59 @@ export const SUPPORTED_CURRENCIES = Object.freeze(["CNY"]);
 /** Canonical merchant id: lowercase ASCII, digits, and . _ : @ - (Alipay PIDs, app ids, slugs). */
 export const MERCHANT_ID_PATTERN = /^[a-z0-9][a-z0-9._:@-]{0,63}$/;
 
+/** Safe cryptographic request nonce charset (ASCII alphanumeric + _ - . :). */
+export const NONCE_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/** Maximum single-payment integer fen accepted by validation (¥9,999,999,999.99). */
+export const MAX_AMOUNT_CENTS = 999_999_999_999;
+
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 // Format (Cf) chars cover zero-width space/joiner, BOM, and bidi overrides.
 // Control (Cc) chars other than tab/newline/carriage return are dropped too.
 const INVISIBLE_RE = /[\p{Cf}]|[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu;
+const BIDI_OVERRIDE_RE = /[\u202A-\u202E\u2066-\u2069]/u;
+
+/**
+ * Count invisible format/control characters (zero-width joiners, BOM, bidi controls) in raw text.
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function countInvisibleChars(value) {
+  if (typeof value !== "string" || !value) return 0;
+  const matches = value.match(INVISIBLE_RE);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * True when raw text contains Unicode bidirectional override/isolate control characters.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function hasBidiOverride(value) {
+  return typeof value === "string" && BIDI_OVERRIDE_RE.test(value);
+}
+
+/**
+ * Reject prototype-pollution keys (`__proto__`, `constructor`, `prototype`) recursively in untrusted JSON objects.
+ * @param {unknown} value
+ * @param {number} [depth=0]
+ */
+export function assertNoPrototypePollution(value, depth = 0) {
+  if (depth > 16 || !value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoPrototypePollution(item, depth + 1);
+    return;
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      throw new AegisPayError(ErrorCodes.ERR_PROTOTYPE_POLLUTION, `Forbidden property '${key}' in payload`, {
+        key
+      });
+    }
+    assertNoPrototypePollution(value[key], depth + 1);
+  }
+}
 
 /**
  * NFKC-fold (fullwidth -> ASCII, compatibility forms) and strip invisible characters.
@@ -79,17 +129,49 @@ export function canonicalMerchantId(value) {
 
 /**
  * Strict amount in fen: a safe positive integer number, or a plain digit string.
- * Booleans, arrays, floats, exponent strings, NaN, Infinity, and negatives are rejected.
+ * Booleans, arrays, floats, exponent strings, hex/octal/binary strings, signs, underscores,
+ * NaN, Infinity, BigInt, valueOf coercion traps, and overflowing values are rejected.
  * @param {unknown} value
  */
 export function parseAmountCents(value) {
   let amount = NaN;
   if (typeof value === "number") amount = value;
-  else if (typeof value === "string" && /^[0-9]{1,15}$/.test(value.trim())) amount = Number(value.trim());
-  if (!Number.isSafeInteger(amount) || amount <= 0) {
-    fail("amountCents must be a positive integer", { field: "amountCents" });
+  else if (typeof value === "string" && /^[0-9]{1,12}$/.test(value.trim())) amount = Number(value.trim());
+  if (!Number.isSafeInteger(amount) || amount <= 0 || amount > MAX_AMOUNT_CENTS) {
+    fail("amountCents must be a positive integer within safe bounds", { field: "amountCents" });
   }
   return amount;
+}
+
+/**
+ * Optional one-time cryptographic request nonce (anti-replay across distinct idempotency keys).
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function canonicalNonce(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") fail("requestNonce must be a string", { field: "requestNonce" });
+  if (countInvisibleChars(value) > 0) {
+    fail("requestNonce must not contain invisible control characters", { field: "requestNonce" });
+  }
+  const trimmed = value.trim();
+  if (!NONCE_PATTERN.test(trimmed)) {
+    fail("requestNonce must be 8-128 ASCII characters of [A-Za-z0-9._:-]", { field: "requestNonce" });
+  }
+  return trimmed;
+}
+
+/**
+ * Optional request timestamp in Unix epoch milliseconds for replay freshness checks.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+export function parseRequestTimestampMs(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    fail("requestTimestampMs must be a positive integer epoch timestamp in ms", { field: "requestTimestampMs" });
+  }
+  return value;
 }
 
 /**

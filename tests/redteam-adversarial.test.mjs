@@ -1,5 +1,5 @@
-// Opus red-team adversarial regression suite (2026-11-29).
-// Each test pins a concrete exploit found during the judge-perspective audit.
+// Red-team adversarial security regression suite.
+// Each test pins a concrete exploit found during financial-architect security audits.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -24,8 +24,12 @@ function makeEngine(overrides = {}) {
   });
 }
 
-function mcpCall(engine, name, args, id = 1) {
-  return handleMcpRequest({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }, engine);
+function mcpCall(engine, name, args, id = 1, options = {}) {
+  return handleMcpRequest(
+    { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+    engine,
+    options
+  );
 }
 
 async function withServer(engineOptions, fn) {
@@ -74,8 +78,8 @@ async function withLiveEnv(fn) {
   }
 }
 
-describe("Opus red-team adversarial regressions", { concurrency: false }, () => {
-  it("49. P0: a prompt-injected agent cannot self-approve its own HITL hold over MCP", async () => {
+describe("Red-team adversarial security regressions", { concurrency: false }, () => {
+  it("49. P0: a prompt-injected agent cannot self-approve its own HITL hold over MCP (isolated default + opt-in relay)", async () => {
     const engine = makeEngine();
     const held = await mcpCall(engine, "authorize_agent_payment", {
       idempotencyKey: "rt-self-approve",
@@ -85,25 +89,49 @@ describe("Opus red-team adversarial regressions", { concurrency: false }, () => 
     const { confirmationId } = held.result.structuredContent;
     assert.equal(held.result.structuredContent.status, "PENDING_CONFIRMATION");
 
-    const noCode = await mcpCall(engine, "confirm_pending_payment", { confirmationId, approved: true });
+    // Default untrusted MCP plane physically isolates confirm_pending_payment
+    const isolated = await mcpCall(engine, "confirm_pending_payment", { confirmationId, approved: true });
+    assert.equal(isolated.result.isError, true);
+    assert.equal(isolated.result.structuredContent.code, ErrorCodes.ERR_CONTROL_PLANE_ISOLATED);
+
+    // Even when a host explicitly opts into OOB code relay, missing/guessed codes fail & lock after 3 tries
+    const noCode = await mcpCall(
+      engine,
+      "confirm_pending_payment",
+      { confirmationId, approved: true },
+      2,
+      { allowOobCodeRelay: true }
+    );
     assert.equal(noCode.result.isError, true);
     assert.equal(noCode.result.structuredContent.code, ErrorCodes.ERR_HITL_APPROVAL_CODE_INVALID);
 
     for (const guess of ["000000", "123456"]) {
-      const res = await mcpCall(engine, "confirm_pending_payment", { confirmationId, approved: true, approvalCode: guess });
+      const res = await mcpCall(
+        engine,
+        "confirm_pending_payment",
+        { confirmationId, approved: true, approvalCode: guess },
+        3,
+        { allowOobCodeRelay: true }
+      );
       assert.equal(res.result.isError, true);
     }
     assert.equal(engine.pendingConfirmations.get(confirmationId).status, "LOCKED");
-    const afterLock = await mcpCall(engine, "confirm_pending_payment", {
-      confirmationId,
-      approved: true,
-      approvalCode: engine.pendingConfirmations.get(confirmationId).approvalCode
-    });
+    const afterLock = await mcpCall(
+      engine,
+      "confirm_pending_payment",
+      {
+        confirmationId,
+        approved: true,
+        approvalCode: engine.pendingConfirmations.get(confirmationId).approvalCode
+      },
+      4,
+      { allowOobCodeRelay: true }
+    );
     assert.equal(afterLock.result.structuredContent.code, ErrorCodes.ERR_CONFIRMATION_NOT_FOUND);
     assert.equal(engine.policyEngine.getBudgetSnapshot().spent24hCents, 0);
   });
 
-  it("50. the out-of-band human code settles over MCP and never leaks to agent-facing output", async () => {
+  it("50. the out-of-band human code/token settles cleanly and never leaks to agent-facing output", async () => {
     const challenges = [];
     const engine = makeEngine({ onHitlChallenge: (c) => challenges.push(c) });
     const held = await mcpCall(engine, "authorize_agent_payment", {
@@ -114,17 +142,27 @@ describe("Opus red-team adversarial regressions", { concurrency: false }, () => 
     });
     assert.equal(challenges.length, 1);
     const code = challenges[0].approvalCode;
+    const token = challenges[0].oobToken;
     assert.match(code, /^[0-9]{6}$/);
+    assert.match(token, /^oob_v1_[0-9a-f]{32}$/);
     const budget = await mcpCall(engine, "check_spend_budget", { sessionId: "rt-s50" });
     const leakSurface = JSON.stringify([held, budget]);
     assert.equal(leakSurface.includes(`"approvalCode"`), false);
+    assert.equal(leakSurface.includes(`"oobToken"`), false);
+    assert.equal(leakSurface.includes(token), false);
     assert.equal(leakSurface.includes(`"failedAttempts"`), false);
 
-    const settled = await mcpCall(engine, "confirm_pending_payment", {
-      confirmationId: held.result.structuredContent.confirmationId,
-      approved: true,
-      approvalCode: code
-    });
+    const settled = await mcpCall(
+      engine,
+      "confirm_pending_payment",
+      {
+        confirmationId: held.result.structuredContent.confirmationId,
+        approved: true,
+        approvalCode: code
+      },
+      2,
+      { allowOobCodeRelay: true }
+    );
     assert.equal(settled.result.structuredContent.status, "SETTLED");
     assert.equal(settled.result.structuredContent.receipt.amountCents, 28000);
   });
@@ -138,7 +176,13 @@ describe("Opus red-team adversarial regressions", { concurrency: false }, () => 
         (err) => err.code === ErrorCodes.ERR_VALIDATION
       );
     }
-    const mcpRes = await mcpCall(engine, "confirm_pending_payment", { confirmationId: held.confirmationId, approved: "false" });
+    const mcpRes = await mcpCall(
+      engine,
+      "confirm_pending_payment",
+      { confirmationId: held.confirmationId, approved: "false" },
+      1,
+      { allowOobCodeRelay: true }
+    );
     assert.equal(mcpRes.result.isError, true);
     assert.equal(engine.pendingConfirmations.get(held.confirmationId).status, "PENDING");
 
@@ -446,12 +490,16 @@ describe("Opus red-team adversarial regressions", { concurrency: false }, () => 
     assert.equal(engine.policyEngine.getBudgetSnapshot().spent24hCents, 28000);
   });
 
-  it("66. P0: stdio MCP server boots from an install path with spaces and CJK; HITL code goes to stderr only", async () => {
+  it("66. P0: stdio MCP server boots from an install path with spaces and CJK; HITL OOB token/code goes to stderr only", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aegispay 智付盾 "));
     try {
       fs.cpSync(path.join(ROOT, "src"), path.join(dir, "src"), { recursive: true });
       fs.copyFileSync(path.join(ROOT, "package.json"), path.join(dir, "package.json"));
-      const child = spawn(process.execPath, [path.join(dir, "src", "mcp-server.mjs")], { stdio: ["pipe", "pipe", "pipe"] });
+      const stateFile = path.join(dir, "durable-state.json");
+      const child = spawn(process.execPath, [path.join(dir, "src", "mcp-server.mjs")], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, AEGISPAY_STATE_PATH: stateFile }
+      });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (d) => (stdout += d));
@@ -476,10 +524,13 @@ describe("Opus red-team adversarial regressions", { concurrency: false }, () => 
       const responses = stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
       assert.equal(responses.length, 3, "notification must not get a response; requests must");
       assert.equal(responses[0].result.serverInfo.name, "aegispay-skill-mcp");
-      assert.equal(responses[1].result.tools.length, 5);
+      assert.equal(responses[1].result.tools.length, 4, "confirm_pending_payment must be isolated off untrusted agent plane");
       assert.equal(responses[2].result.structuredContent.status, "PENDING_CONFIRMATION");
       assert.match(stderr, /approvalCode=[0-9]{6}/);
+      assert.match(stderr, /oobToken=oob_v1_[0-9a-f]{32}/);
       assert.equal(stdout.includes("approvalCode="), false);
+      assert.equal(stdout.includes("oobToken="), false);
+      assert.equal(fs.existsSync(stateFile), true, "stdio MCP server must persist durable state on disk");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

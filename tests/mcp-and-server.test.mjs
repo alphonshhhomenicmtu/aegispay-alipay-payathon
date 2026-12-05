@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { AegisPayEngine } from "../src/aegispay.mjs";
-import { MCP_TOOLS, handleMcpRequest } from "../src/mcp-server.mjs";
+import { MCP_AGENT_TOOLS, MCP_RELAY_TOOLS, MCP_TOOLS, handleMcpRequest } from "../src/mcp-server.mjs";
 import { createAegisPayServer } from "../src/server.mjs";
 import { ErrorCodes } from "../src/errors.mjs";
 
@@ -13,7 +13,7 @@ describe("MCP Tool Server & HTTP Sandbox API", () => {
     assert.equal(res.result.serverInfo.name, "aegispay-skill-mcp");
   });
 
-  it("27. MCP tools/list exposes all 5 required tools with valid JSON schemas", async () => {
+  it("27. MCP tools/list exposes strictly 4 Agent Plane tools by default (HITL approve isolated out-of-band)", async () => {
     const engine = new AegisPayEngine({ signingSecret: "test-mcp-secret" });
     const res = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, engine);
     const names = res.result.tools.map((t) => t.name);
@@ -21,13 +21,20 @@ describe("MCP Tool Server & HTTP Sandbox API", () => {
       "quote_and_audit_payment",
       "authorize_agent_payment",
       "check_spend_budget",
-      "revoke_agent_session",
-      "confirm_pending_payment"
+      "revoke_agent_session"
     ]);
-    for (const tool of MCP_TOOLS) {
+    assert.equal(names.includes("confirm_pending_payment"), false);
+    for (const tool of [...MCP_AGENT_TOOLS, ...MCP_RELAY_TOOLS, ...MCP_TOOLS]) {
       assert.equal(tool.inputSchema.type, "object");
       assert.equal(tool.inputSchema.additionalProperties, false);
     }
+
+    // Opt-in relay mode exposes confirm_pending_payment only when explicitly enabled
+    const relayRes = await handleMcpRequest({ jsonrpc: "2.0", id: 20, method: "tools/list" }, engine, {
+      allowOobCodeRelay: true
+    });
+    assert.equal(relayRes.result.tools.length, 5);
+    assert.ok(relayRes.result.tools.some((t) => t.name === "confirm_pending_payment"));
   });
 
   it("28. MCP quote_and_audit_payment dry-runs without spending budget", async () => {
@@ -156,6 +163,12 @@ describe("MCP Tool Server & HTTP Sandbox API", () => {
       });
       const verifyData = await verifyRes.json();
       assert.equal(verifyData.valid, true);
+
+      const ledgerRes = await fetch(`${baseUrl}/api/audit/verify`);
+      assert.equal(ledgerRes.status, 200);
+      const ledgerData = await ledgerRes.json();
+      assert.equal(ledgerData.valid, true);
+      assert.ok(ledgerData.count >= 1);
     } finally {
       server.close();
     }

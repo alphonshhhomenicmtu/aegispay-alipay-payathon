@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AegisPayEngine } from "./aegispay.mjs";
 import { AegisPayError, ErrorCodes } from "./errors.mjs";
+import { assertNoPrototypePollution } from "./normalize.mjs";
 import { isMainModule } from "./runtime.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -80,8 +81,10 @@ export function createAegisPayServer(engineOptions = {}) {
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             return reject(new AegisPayError(ErrorCodes.ERR_VALIDATION, "JSON body must be an object"));
           }
+          assertNoPrototypePollution(parsed);
           resolve(parsed);
-        } catch {
+        } catch (err) {
+          if (err instanceof AegisPayError) return reject(err);
           reject(new AegisPayError(ErrorCodes.ERR_VALIDATION, "Invalid JSON body"));
         }
       });
@@ -133,8 +136,19 @@ export function createAegisPayServer(engineOptions = {}) {
       if (req.method === "GET" && urlPath === "/api/state") {
         return sendJson(res, 200, {
           budget: engine.checkSpendBudget("agent-session-alpha"),
-          auditLog: engine.auditLog.slice(0, 30)
+          auditLog: engine.auditLog.slice(0, 30),
+          auditChain: engine.verifyAuditLedger()
         });
+      }
+
+      if (req.method === "GET" && urlPath === "/api/audit/verify") {
+        const verification = engine.verifyAuditLedger();
+        const checkpoint = verification.valid ? engine.signAuditCheckpoint() : null;
+        return sendJson(res, 200, { ...verification, checkpoint });
+      }
+
+      if (req.method === "GET" && urlPath === "/api/audit/checkpoint") {
+        return sendJson(res, 200, engine.signAuditCheckpoint());
       }
 
       if (req.method === "POST" && urlPath === "/api/quote") {

@@ -93,6 +93,17 @@ function renderState(state) {
     }
   }
 
+  const chainPill = $("chain-pill");
+  if (chainPill && state.auditChain) {
+    if (state.auditChain.valid) {
+      chainPill.textContent = `SHA-256 Chain: VERIFIED (#${state.auditChain.headSeq})`;
+      chainPill.classList.remove("revoked");
+    } else {
+      chainPill.textContent = `SHA-256 Chain: TAMPERED (${state.auditChain.errorCode || "ERR"})`;
+      chainPill.classList.add("revoked");
+    }
+  }
+
   const tbody = $("audit-tbody");
   const logs = state.auditLog || [];
   $("audit-count").textContent = `${logs.length} events`;
@@ -265,6 +276,41 @@ $("sim-hitl").addEventListener("click", async () => {
     description: "GPU cluster burst reservation (4h)"
   });
   renderResult(res.data);
+  await refreshState();
+});
+
+$("sim-smurfing").addEventListener("click", async () => {
+  const stamp = Date.now();
+  const sharedNonce = `nonce_smurf_${stamp}`;
+  const first = await api("/api/authorize", {
+    sessionId: SESSION_ID,
+    idempotencyKey: `sim-nonce-a-${stamp}`,
+    requestNonce: sharedNonce,
+    merchantId: "fresh-skill-vendor",
+    amountCents: 9000,
+    track: "Agent Pay",
+    description: "Structured split #1 with one-time requestNonce"
+  });
+  const replayNonce = await api("/api/authorize", {
+    sessionId: SESSION_ID,
+    idempotencyKey: `sim-nonce-b-${stamp}`,
+    requestNonce: sharedNonce,
+    merchantId: "fresh-skill-vendor",
+    amountCents: 9000,
+    track: "Agent Pay",
+    description: "Cross-key replay attempt reusing burned nonce"
+  });
+  renderResult({
+    scenario: "Split-Smurfing & Cross-Key Nonce Replay",
+    firstSplit: { ok: first.ok, status: first.data.status || first.data.code, tradeNo: first.data.receipt?.tradeNo },
+    crossKeyNonceReplay: { ok: replayNonce.ok, code: replayNonce.data.code, message: replayNonce.data.message }
+  });
+  await refreshState();
+});
+
+$("btn-verify-chain").addEventListener("click", async () => {
+  const res = await api("/api/audit/verify");
+  renderResult({ scenario: "SHA-256 Audit Hash-Chain & HMAC Checkpoint Verification", ...res.data });
   await refreshState();
 });
 
